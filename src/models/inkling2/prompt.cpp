@@ -9,6 +9,7 @@
 
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_bf16_moe.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/log.hpp"
@@ -379,6 +380,7 @@ public:
         for (int l = 0; l < g_.n_layers; ++l) {
             const LayerWeights& w = m_.layer(l);
             if (w.gu_type == kTypeMxfp8 && w.d_type == kTypeMxfp8 && mxfp8_shape()) continue;
+            if (w.gu_type == kTypeBF16 && w.d_type == kTypeBF16 && bf16_shape()) continue;
             if (!ready(w.gu_type, 2 * (int64_t) F) || !ready(w.d_type, E)) return false;
         }
         if (cudaStreamSynchronize(stream_) != cudaSuccess) {
@@ -2352,6 +2354,16 @@ private:
             return;
         }
 #endif
+        if (w.gu_type == kTypeBF16 && w.d_type == kTypeBF16 && bf16_shape()) {
+            // The wide experts: float activations, so nothing is rounded to q8_1 on the way in, and the pair buffer
+            // holds [gate; up] per entry as the quantised path's does (stride 2F, up at gate + F).
+            const bk::NativeExpertLayout Lb = bk::native_expert_layout(kTypeBF16, kTypeBF16, E, F);
+            bk::native_expert_grouped_bf16(Lb, w.experts, (int64_t) w.expert_stride, nullptr, b.bounds, nullptr,
+                                           n_local, b.tok, b.dst, pairs, pairs, b.nrm, E, b.gu, 2 * (int64_t) F,
+                                           b.gu + F, 2 * (int64_t) F, b.h, F, b.gu, E, stream, pairs);
+            if (!skip_combine) finish_combine();
+            return;
+        }
         mmq::quantize(b.nrm, b.tok, b.xq, w.gu_type, E, E, pairs, stream);
         mmq::Product p;
         p.w = w.experts;
@@ -2433,6 +2445,8 @@ private:
         return false;
 #endif
     }
+    // the bf16 experts these kernels read: whole 16-byte weight words
+    bool bf16_shape() const { return (g_.n_embd % 8) == 0 && (g_.n_ff_exp % 8) == 0; }
     bool mxfp8_shape() const {
         return (g_.n_embd % 128) == 0 && (g_.n_ff_exp % 128) == 0 && g_.n_expert <= 1024;
     }

@@ -16,6 +16,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_bf16_moe.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -24,6 +25,8 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #if defined(BASALT_HIP)
 #include "basalt/models/inkling2/fp8_decode_hip.hpp"
 #include "basalt/models/inkling2/nvfp4_decode_hip.hpp"
@@ -1128,6 +1131,7 @@ public:
 #if defined(BASALT_HIP)
         xo_f32_ = f(R * out_w);
         for (float*& p : nrm_qkv_) p = f(R * E);
+        for (float*& p : deq_qkv_) p = f(R * E);
         const size_t prep_scr_bytes = std::max(fp8_qkv_prep_scratch_bytes(), q8_soa_qkv_prep_scratch_bytes());
         prep_scr_ = alloc(prep_scr_bytes, ok);
 #endif
@@ -2170,6 +2174,20 @@ public:
             cudaSetDevice(m_.card_device(elastic_card_[i]));
             if (!elastic_[i]->ensure(bytes, 0, err)) {
                 rollback_elastic(i);
+                {
+                    uint64_t free_b = 0, total_b = 0;
+                    cudaMemGetInfo(&free_b, &total_b);
+                    basalt::log::info("basalt inkling2",
+                                      "KV grow refused: target %lld positions (step %lld), %.1f MiB an array over %zu arrays, "
+                                      "cell %llu B; array %zu/%zu backed %.1f of %.1f MiB; device %.0f of %.0f MiB free; "
+                                      "KV pool %.0f of %.0f MiB free",
+                                      (long long) target, (long long) kv_step(), (double) bytes / 1048576.0, elastic_.size(),
+                                      (unsigned long long) cell_bytes(), i + 1, elastic_.size(),
+                                      (double) elastic_[i]->backed() / 1048576.0, (double) elastic_[i]->capacity() / 1048576.0,
+                                      (double) free_b / 1048576.0, (double) total_b / 1048576.0,
+                                      (double) m_.kv_pool(elastic_card_[i]).free() / 1048576.0,
+                                      (double) m_.kv_pool(elastic_card_[i]).budget() / 1048576.0);
+                }
                 err = "the caches cannot grow to " + std::to_string(target) + " positions: " + err;
                 return false;
             }
@@ -2599,8 +2617,11 @@ private:
 #if defined(BASALT_HIP)
         const bool can_fp8_geom = (E == kWidth && rows >= 1 && rows <= kDecodeRows);
         const bool can_soa_geom = can_fp8_geom && rows <= opt_soa_dense_max_t_;
-        const bool use_fp8_qkv = can_fp8_geom && opt_fp8_qkv() && w.proj_fp8 && w.proj_fp8_scale;
-        const bool use_soa_qkv = can_soa_geom && !use_fp8_qkv && opt_soa_dense_ && w.proj_q8_soa != nullptr;
+        // A BF16 trunk in the pack (converter --trunk bf16): every decode visit multiplies fp32 activations by BF16
+        // rows. Prefill and the fused paths keep the Q8_0 copy the loader rounds from the same tensor.
+        const bool use_bf16_qkv = can_fp8_geom && w.proj_bf16 != nullptr;
+        const bool use_fp8_qkv = !use_bf16_qkv && can_fp8_geom && opt_fp8_qkv() && w.proj_fp8 && w.proj_fp8_scale;
+        const bool use_soa_qkv = can_soa_geom && !use_fp8_qkv && !use_bf16_qkv && opt_soa_dense_ && w.proj_q8_soa != nullptr;
         const bool use_fp8_out = can_fp8_geom && opt_fp8_out() && w.out_fp8 && w.out_fp8_scale;
         const bool use_soa_out = can_soa_geom && !use_fp8_out && opt_soa_dense_ && w.out_q8_soa != nullptr;
         const bool use_fp8_moe = can_fp8_geom && opt_fp8_moe_ && g_.n_ff_exp == 1152 && w.experts_fp8 && w.blob_table_fp8;
@@ -2608,7 +2629,7 @@ private:
                                    (use_soa_qkv && opt_soa_qkv_prep_ && prep_scr_ != nullptr);
 #else
         const bool use_fp8_qkv = false, use_soa_qkv = false, use_fp8_out = false, use_soa_out = false,
-                   use_fp8_moe = false, fuse_qkv_prep = false;
+                   use_fp8_moe = false, fuse_qkv_prep = false, use_bf16_qkv = false;
         (void) use_soa_qkv;
         (void) use_soa_out;
         (void) fuse_qkv_prep;
@@ -2640,7 +2661,7 @@ private:
                     mn.norm[j] = norms[j];
                     mn.q8[j] = use_fp8_qkv ? nullptr : xq_[j];
 #if defined(BASALT_HIP)
-                    if (use_fp8_qkv) mn.norm_out_arr[j] = nrm_qkv_[j];
+                    if (use_fp8_qkv || use_bf16_qkv) mn.norm_out_arr[j] = nrm_qkv_[j];
 #endif
                 }
                 mix_norm(mn, n_in, rows, stream_);
@@ -2658,7 +2679,7 @@ private:
                 ca.norm[s] = norms[s];
                 ca.q8[s] = use_fp8_qkv ? nullptr : xq_[s];
 #if defined(BASALT_HIP)
-                if (use_fp8_qkv) ca.norm_out_arr[s] = nrm_qkv_[s];
+                if (use_fp8_qkv || use_bf16_qkv) ca.norm_out_arr[s] = nrm_qkv_[s];
 #endif
             }
             ca.scratch = ctrl_scr_;
@@ -2668,6 +2689,7 @@ private:
             controllers(ca, 3, rows, stream_);
         }
         // the projections: one product over every row of the fused matrix when the three inputs are one
+
         AttnPrep ap;
         float* yk = (!full && !msgs) ? (y_ + kProjQ) : (y_ + (size_t) rows * kProjQ);
         float* yv = (!full && !msgs) ? (y_ + kProjQ + kProjKV) : (yk + (size_t) rows * kProjKV);
@@ -2697,7 +2719,30 @@ private:
         ap.r = r_;
         ap.sink = sink_;
 #if defined(BASALT_HIP)
-        if (use_fp8_qkv) {
+        if (use_bf16_qkv) {
+            const bool seg_inputs = full || (msgs != nullptr);
+            // The epilogue stays unfused on this path: decode_prepare() below runs as its own kernel over the same
+            // buffers, which is what the non-fused fp8/soa paths already do.
+            // The Q8_0 and SoA paths multiply the *q8_1* activations (xq_), not the mix's fp32 norm. Feed the BF16
+            // projection the same values, dequantized, so the only difference left is the weight precision.
+            for (int s = 0; s < 3; ++s) bk::dequant_q8_1_rows(xq_[s], deq_qkv_[s], (int64_t) rows * E, stream_);
+            if (!seg_inputs) {
+                // bf16_rows_dot's WMMA path accumulates in BF16, which drifts enough over a stack of layers to
+                // change the model's answers; the fp32-accumulating gemv is exact but takes 1..8 rows.
+                if (rows <= 8) bk::bf16_gemv_fp32_mmvf_multi(deq_qkv_[0], E, w.proj_bf16, y_, kProj, E, kProj, rows, stream_);
+                else bk::bf16_rows_dot(deq_qkv_[0], w.proj_bf16, y_, rows, kProj, E, stream_);
+            } else {
+                for (int s = 0; s < 3; ++s) {
+                    const float* xs = deq_qkv_[s];
+                    const int row0 = s == 0 ? 0 : (s == 1 ? kRowK : kRowV);
+                    const int n_out = s == 0 ? kProjQ : kProjKV;
+                    float* ys = s == 0 ? y_ : (s == 1 ? yk : yv);
+                    const uint16_t* wb = w.proj_bf16 + (size_t) row0 * E;
+                    if (rows <= 8) bk::bf16_gemv_fp32_mmvf_multi(xs, E, wb, ys, n_out, E, n_out, rows, stream_);
+                    else bk::bf16_rows_dot(xs, wb, ys, rows, n_out, E, stream_);
+                }
+            }
+        } else if (use_fp8_qkv) {
             const bool seg_inputs = full || (msgs != nullptr);
             fp8_qkv_prep_decode_hip(w.proj_fp8, w.proj_fp8_scale,
                                     nrm_qkv_[0], seg_inputs ? nrm_qkv_[1] : nrm_qkv_[0],
@@ -2763,6 +2808,9 @@ private:
 #endif
 #if defined(BASALT_HIP)
         if (fuse_qkv_prep) {
+            attention_decode(aa, rows, max_keys, att_scr_, use_fp8_out ? xo_f32_ : nullptr, stream_);
+        } else if (use_bf16_qkv) {
+            decode_prepare(ap, rows, stream_);
             attention_decode(aa, rows, max_keys, att_scr_, use_fp8_out ? xo_f32_ : nullptr, stream_);
         } else if (use_fp8_out) {
             decode_prepare(ap, rows, stream_);
@@ -2919,7 +2967,19 @@ private:
         }
         const int pairs = rows * g_.n_used;
         const int grid_groups = std::min(pairs, g_.n_expert);
-        if (use_fp8_moe) {
+        if (w.gu_type == kTypeBF16 && w.d_type == kTypeBF16) {
+            // the wide layers: float activations (nrm, before the q8_1 rounding), gate/up/h from the scratch
+            bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
+            L.gate_softcap = g_.gate_softcap;
+            L.up_softcap = g_.up_softcap;
+            const size_t f = (size_t) pairs * (size_t) g_.n_ff_exp * sizeof(float), fa = (f + 255) & ~(size_t) 255;
+            float* gate = (float*) ex_scr_;
+            float* up = (float*) ((uint8_t*) ex_scr_ + fa);
+            float* hh = (float*) ((uint8_t*) ex_scr_ + 2 * fa);
+            bk::native_expert_grouped_bf16(L, nullptr, 0, ex_ptr_, ex_start_, ex_ng_, 0, ex_tok_, ex_dst_, grid_groups,
+                                           pairs, nrm, E, gate, g_.n_ff_exp, up, g_.n_ff_exp, hh, g_.n_ff_exp,
+                                           ex_rows_, E, stream_, grid_groups);
+        } else if (use_fp8_moe) {
             fp8_moe_coda_decode_hip(ex_ptr_, ex_start_, ex_ng_, ex_dst_, ex_tok_, grid_groups, pairs,
                                     nrm, ex_scr_, ex_rows_, g_.gate_softcap, g_.up_softcap, stream_);
         } else if (w.nvfp4_soa_) {
@@ -5076,6 +5136,7 @@ private:
     cudaEvent_t draft_ev1_ = nullptr;
     float* xo_f32_ = nullptr;
     float* nrm_qkv_[3] = {};
+    float* deq_qkv_[3] = {};   // q8_1 activations dequantized to fp32 for the BF16-trunk projection
     void* prep_scr_ = nullptr;
     float* moe_part_ = nullptr;
     float* logits_p0_ = nullptr;

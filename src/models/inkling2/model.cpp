@@ -456,6 +456,24 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     if (tp2_ && !(msg_queries_peer_ = reinterpret_cast<float*>(peer_buf((uint64_t) (g.loop_end - g.loop_start) * msg_floats * 4))))
         return fail("out of device memory loading the peer loop's message queries");
 #endif
+    // A pack may carry the trunk (the q, k, v, output, gate, rel and sink projections) in BF16 instead of Q8_0
+    // (converter --trunk bf16): keep a BF16 copy for decode and still round a Q8_0 copy for prefill, the split paths
+    // and the output projection. The pack says so itself, so no switch is needed; BASALT_TRUNK_BF16 overrides the
+    // guess: 1 = force on, 2 = accept the pack but keep only the Q8_0 copy (the control arm), 0 = force off.
+    {
+        const char* tf = std::getenv("BASALT_TRUNK_BF16");
+        const TensorRef* probe = pack_.find("blk.0.attn_q.weight");
+        trunk_bf16_ = tf ? std::strcmp(tf, "0") != 0 : (probe != nullptr && probe->type == kTypeBF16);
+        bf16_decode_ = trunk_bf16_ && !(tf != nullptr && std::strcmp(tf, "2") == 0);
+#if !defined(BASALT_HIP)
+        // The BF16 decode copy is the ROCm kernel path; a CUDA build loads the pack and rounds the Q8_0 copy,
+        // which is every other path's copy, so it does not pay twice for the trunk.
+        bf16_decode_ = false;
+#endif
+    }
+    if (trunk_bf16_)
+        log::info("basalt inkling2", bf16_decode_ ? "trunk: BF16 pack, BF16 decode copy + Q8_0 for the other paths"
+                                                  : "trunk: BF16 pack accepted, Q8_0 only (BASALT_TRUNK_BF16=2)");
     for (int l = 0; l < g.n_layers; ++l) {
         LayerWeights& w = layers_[(size_t) l];
         const bool full = !g.swa[(size_t) l];
@@ -597,9 +615,32 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         // the fused projection
         if (!(w.proj = device_buf((uint64_t) kProj * kQ8Row))) return fail("out of device memory loading layer " + std::to_string(l));
         cudaMemset(w.proj, 0, (size_t) kProj * kQ8Row);
+        // BASALT_TRUNK_BF16=1: a pack may carry the trunk in BF16. Keep a BF16 copy for decode (bf16_gemv) and
+        // still round a Q8_0 copy for every other path (prefill, split, the output projection).
+        if (bf16_decode_ && !(w.proj_bf16 = reinterpret_cast<uint16_t*>(device_buf((uint64_t) kProj * kWidth * 2))))
+            return fail("out of device memory loading the BF16 trunk of layer " + std::to_string(l));
+        if (bf16_decode_) cudaMemset(w.proj_bf16, 0, (size_t) kProj * kWidth * 2);
         for (const ProjPart& part : kProjParts) {
             if (part.full_only && !full) continue;
             const TensorRef* t = pack_.find(b + part.suffix);
+            const uint64_t bf16_bytes = (uint64_t) part.rows * kWidth * 2;
+            if (trunk_bf16_ && t && t->type == kTypeBF16 && t->bytes == bf16_bytes) {
+                core::LoadItem it;
+                it.file = file;
+                it.off = t->offset;
+                it.bytes = t->bytes;
+                it.dev = w.proj + (uint64_t) part.row0 * kQ8Row;
+                it.device = device_;
+                it.conv = core::Conv::Bf16ToQ8_0;
+                reads.add(it);
+                if (w.proj_bf16) {
+                    core::LoadItem ib = it;
+                    ib.dev = reinterpret_cast<uint8_t*>(w.proj_bf16) + (uint64_t) part.row0 * kWidth * 2;
+                    ib.conv = core::Conv::Copy;
+                    reads.add(ib);
+                }
+                continue;
+            }
             if (!t || t->type != kTypeQ8_0 || t->bytes != (uint64_t) part.rows * kQ8Row)
                 return fail(b + part.suffix + (t ? " is not Q8_0 of the expected rows" : " is missing"));
             core::LoadItem it;
@@ -613,7 +654,9 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         {
             const TensorRef* t = pack_.find(b + "attn_output.weight");
             const uint64_t want = n_embd * (3072 / 32 * 34);
-            if (!t || t->type != kTypeQ8_0 || t->bytes != want) return fail(b + "attn_output.weight is not Q8_0 [3072][n_embd]");
+            const bool out_bf16 = trunk_bf16_ && t && t->type == kTypeBF16 && t->bytes == (uint64_t) 3072 * n_embd * 2;
+            if (!out_bf16 && (!t || t->type != kTypeQ8_0 || t->bytes != want))
+                return fail(b + "attn_output.weight is not Q8_0 [3072][n_embd]");
             if (!(w.out = device_buf(want))) return fail("out of device memory loading layer " + std::to_string(l));
             core::LoadItem it;
             it.file = file;
@@ -621,6 +664,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             it.bytes = t->bytes;
             it.dev = w.out;
             it.device = device_;
+            if (out_bf16) it.conv = core::Conv::Bf16ToQ8_0;
             reads.add(it);
         }
         dense += (uint64_t) kProj * kQ8Row + n_embd * (3072 / 32 * 34);
@@ -960,8 +1004,9 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
         const std::vector<int32_t>& slot = spill_.slot.empty() ? std::vector<int32_t>() : spill_.slot[(size_t) l];
         if (slot.empty()) {
             // the prompt path reads the last expert's down rows (n_ff 1152 columns) on to a multiple of 256 values: zeros there
-            const uint64_t past = std::max(prefill::mmq::read_past_bytes(el.gu_type, g.n_embd),
-                                           prefill::mmq::read_past_bytes(el.d_type, g.n_ff_exp));
+            const uint64_t past =
+                std::max(prefill::mmq::supported(el.gu_type) ? prefill::mmq::read_past_bytes(el.gu_type, g.n_embd) : 0,
+                         prefill::mmq::supported(el.d_type) ? prefill::mmq::read_past_bytes(el.d_type, g.n_ff_exp) : 0);
 #if defined(BASALT_HIP)
             if (tp2_) {
                 LayerWeights& wp = peer_layers_[(size_t) l];

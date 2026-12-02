@@ -290,6 +290,14 @@ if(BUILD_TESTING)
 endif()
 endif()
 
+# The bf16 (type 30) expert kernels: a format, like the others, so its parity test stands on its own.
+if(BUILD_TESTING)
+  add_executable(native_bf16_moe_parity tests/kernels/native_bf16_moe_parity.cpp)
+  target_include_directories(native_bf16_moe_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(native_bf16_moe_parity PRIVATE kernels ggml_quants ${_gpu_runtime_target})
+  basalt_gpu_test(NAME native_bf16_moe_parity COMMAND native_bf16_moe_parity)
+endif()
+
 if(BASALT_MODEL_ERNIE55)
   include(src/models/ernie55/ernie55.cmake)
 endif()
@@ -677,6 +685,7 @@ if(PEER_ADA)
     src/kernels/cuda/wait_abort.cu
     src/kernels/cuda/sampler.cu
     src/kernels/cuda/elementwise.cu
+    src/kernels/cuda/native_bf16_moe.cu
     PROPERTIES COMPILE_OPTIONS "--generate-code=arch=compute_89,code=sm_89")
 endif()
 
@@ -693,6 +702,7 @@ set(_kernels_hip_sources
   src/kernels/cuda/native_mmvq.cu
   src/kernels/cuda/q80_screen.cu
   src/kernels/cuda/native_bf16.cu
+  src/kernels/cuda/native_bf16_moe.cu
   src/kernels/cuda/dequant_bf16.cu
   src/kernels/cuda/wait_abort.cu
   src/kernels/cuda/iq_kernels.cu

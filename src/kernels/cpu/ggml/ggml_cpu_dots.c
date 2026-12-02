@@ -1707,6 +1707,38 @@ static void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, 
 
 }
 
+// bf16 weights against q8_1 activations.  The engine's own wide format: the experts a UD pack keeps at 2 bytes.
+// Deliberately scalar - it exists so the CPU traits are complete (the expert layout check at load and the RAM
+// tier's fallback consult them), not to be fast.
+static void ggml_vec_dot_bf16_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx,
+                                   size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int qk = QK8_1;
+    const int nb = n / qk;
+
+    assert(n % qk == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const uint16_t * GGML_RESTRICT x = vx;
+    const block_q8_1 * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_CPU_FP16_TO_FP32(y[i].d);
+        float sumi = 0.0f;
+        for (int j = 0; j < qk; ++j) {
+            const uint32_t u = (uint32_t) x[i * qk + j] << 16;
+            float w; memcpy(&w, &u, sizeof(float));
+            sumi += w * (float) y[i].qs[j];
+        }
+        sumf += d * sumi;
+    }
+    *s = sumf;
+}
+
 static void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK2_0;
     const int nb = n / qk;
@@ -2206,6 +2238,7 @@ static void ggml_vec_dot_mxfp8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, c
 }
 
 static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
+    [GGML_TYPE_BF16]    = {NULL, ggml_vec_dot_bf16_q8_1, GGML_TYPE_Q8_1, 1},
     [GGML_TYPE_Q2_0]    = {NULL, ggml_vec_dot_q2_0_q8_0, GGML_TYPE_Q8_0, 1},
     [GGML_TYPE_Q5_0]    = {NULL, ggml_vec_dot_q5_0_q8_0, GGML_TYPE_Q8_0, 1},
     [GGML_TYPE_Q5_1]    = {NULL, ggml_vec_dot_q5_1_q8_1, GGML_TYPE_Q8_1, 1},

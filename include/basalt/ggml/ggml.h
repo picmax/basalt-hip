@@ -41,6 +41,7 @@ enum ggml_type {
     GGML_TYPE_IQ2_S = 22,
     GGML_TYPE_IQ4_XS = 23,
     GGML_TYPE_IQ1_M = 29,
+    GGML_TYPE_BF16 = 30,   // 2 bytes, one value per block: the experts a UD pack keeps wide
     GGML_TYPE_MXFP4 = 39,
     GGML_TYPE_NVFP4 = 40,
     GGML_TYPE_Q2_0 = 42,
