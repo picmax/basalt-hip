@@ -301,6 +301,11 @@ if(BUILD_TESTING)
   add_executable(bf16_gemv_determinism tests/kernels/bf16_gemv_determinism.cpp)
   target_include_directories(bf16_gemv_determinism PRIVATE ${_gpu_include_directories})
   target_link_libraries(bf16_gemv_determinism PRIVATE kernels ggml_quants ${_gpu_runtime_target})
+
+  # The other BF16-only kernels: trunk GEMM (rows > 8), the BF16 router gate, the embedding gather.
+  add_executable(bf16_paths_determinism tests/kernels/bf16_paths_determinism.cpp)
+  target_include_directories(bf16_paths_determinism PRIVATE ${_gpu_include_directories})
+  target_link_libraries(bf16_paths_determinism PRIVATE kernels ggml_quants ${_gpu_runtime_target})
 endif()
 
 if(BASALT_MODEL_ERNIE55)
