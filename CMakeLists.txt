@@ -296,6 +296,11 @@ if(BUILD_TESTING)
   target_include_directories(native_bf16_moe_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(native_bf16_moe_parity PRIVATE kernels ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME native_bf16_moe_parity COMMAND native_bf16_moe_parity)
+
+  # Is the BF16 trunk's decode GEMM a function of its inputs?  Only a pack with a BF16 trunk reaches it.
+  add_executable(bf16_gemv_determinism tests/kernels/bf16_gemv_determinism.cpp)
+  target_include_directories(bf16_gemv_determinism PRIVATE ${_gpu_include_directories})
+  target_link_libraries(bf16_gemv_determinism PRIVATE kernels ggml_quants ${_gpu_runtime_target})
 endif()
 
 if(BASALT_MODEL_ERNIE55)
