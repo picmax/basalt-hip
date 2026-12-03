@@ -2357,7 +2357,12 @@ private:
         if (w.gu_type == kTypeBF16 && w.d_type == kTypeBF16 && bf16_shape()) {
             // The wide experts: float activations, so nothing is rounded to q8_1 on the way in, and the pair buffer
             // holds [gate; up] per entry as the quantised path's does (stride 2F, up at gate + F).
-            const bk::NativeExpertLayout Lb = bk::native_expert_layout(kTypeBF16, kTypeBF16, E, F);
+            bk::NativeExpertLayout Lb = bk::native_expert_layout(kTypeBF16, kTypeBF16, E, F);
+            // The caps the model was trained with (expert_gate_softcap 4.0, expert_up_softcap 25.0 here). Decode passes
+            // them; leaving them zero here would run the prompt through an uncapped SwiGLU and make the same token a
+            // different function depending on whether it lands in a prompt chunk or a decode window.
+            Lb.gate_softcap = g_.gate_softcap;
+            Lb.up_softcap = g_.up_softcap;
             bk::native_expert_grouped_bf16(Lb, w.experts, (int64_t) w.expert_stride, nullptr, b.bounds, nullptr,
                                            n_local, b.tok, b.dst, pairs, pairs, b.nrm, E, b.gu, 2 * (int64_t) F,
                                            b.gu + F, 2 * (int64_t) F, b.h, F, b.gu, E, stream, pairs);
