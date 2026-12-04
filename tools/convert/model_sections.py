@@ -36,7 +36,7 @@ FLOAT = {"BF16", "F32", "F16"}
 ROLES = ("gate", "up", "down")
 ALIGN = 64                      # between the tensors of `dense`
 EXPERT_RE = re.compile(r"^blk\.\d+\.ffn_(gate|up|down|gate_up)_exps\.(weight|scale|input_scale)$")
-KIND = {"BF16": "4", "F16": "5", "F32": "2"}
+KIND = {"BF16": "4", "F16": "5", "F32": "2", "Q8_0": "8"}
 QWEN = for_architecture("qwen4exp")
 
 
@@ -186,6 +186,15 @@ def convert_tensor(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool
         rec.update(exact=bool(np.array_equal(got, values)),
                    max_abs_err=float(np.max(np.abs(got.astype(np.float64) - values))) if values.size else 0.0)
         return "4", data, len(data), rec
+    if form == "Q8_0":
+        # requantization to the block format the engine reads (Q8_0: fp16 d per 32 values, ggml's rounding)
+        if type_name != "Q8_0" and not compat_bf16:
+            return f"{name} is {type_name}, but the engine reads Q8_0; use --compat-bf16 (requantizes once)"
+        data = q8_0(values)
+        q = _dequantize(np.frombuffer(data, dtype=np.uint8), "Q8_0")
+        rec.update(method="%s->q8_0 requantized once (--compat-bf16)" % type_name.lower(),
+                   exact=False, max_abs_err=float(np.max(np.abs(q.astype(np.float64) - values))) if values.size else 0.0)
+        return "8", bytes(data), len(data), rec
     if form == "F16":
         if type_name != "F32" and not compat_bf16:
             return f"{name} is {type_name}, but the engine reads F16; use --compat-bf16 (rounds to nearest-even)"
@@ -234,7 +243,8 @@ class Dense:
                 continue
             form = arch.form_of(name)
             # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16)
-            native = t.type_name not in FLOAT and arch.native(name, t.type_name)
+            native = (t.type_name not in FLOAT and arch.native(name, t.type_name)) or \
+                bool(getattr(arch, "all_in_gguf", False))
             # a row gives the first dimension and the rest flattened; meta.tensors has a served tensor's own shape
             if t.type_name not in FLOAT and not native and not compat_bf16:
                 problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
@@ -302,23 +312,68 @@ class Experts:
         if any(int(T["blk.%d.ffn_gate_inp.weight" % l].shape[1]) != self.n_expert for l in self.layers):
             raise ConvertError("the routers disagree on the expert count; a per-layer pruned model cannot be converted")
         self.layout = []
+        self.fused = set()          # layers whose gate and up rows share one interleaved tensor
         offset = 0
         for l in self.layers:
             names = ["blk.%d.ffn_%s_exps.weight" % (l, r) for r in ROLES]
-            if any(n not in T for n in names):
+            if all(n in T for n in names):
+                ts = [T[n] for n in names]
+                if any(t.expected_bytes() is None or len(t.shape) != 3 or int(t.shape[2]) != self.n_expert for t in ts):
+                    raise ConvertError("layer %d: an expert tensor is not [*, *, %d] of whole blocks" % (l, self.n_expert))
+                per = [t.expected_bytes() // self.n_expert for t in ts]
+                blob = sum(per)
+                self.layout.append((l, ts[0].type_id, ts[2].type_id, offset, blob, names, ts[1].type_id))
+                offset += blob * self.n_expert
+                continue
+            # One interleaved gate_up tensor (the unsloth UD GGUF): rows are gate, up, gate, up, ... Basalt's NVFP4
+            # blob wants them grouped -- gate rows, then up rows, then down -- with the per-expert FP32 tail.
+            gu, dn = "blk.%d.ffn_gate_up_exps.weight" % l, "blk.%d.ffn_down_exps.weight" % l
+            gs, ds = "blk.%d.ffn_gate_up_exps.scale" % l, "blk.%d.ffn_down_exps.scale" % l
+            if gu not in T or dn not in T:
                 raise ConvertError("layer %d: missing %s" % (l, ", ".join(n for n in names if n not in T)))
-            ts = [T[n] for n in names]
-            if any(t.expected_bytes() is None or len(t.shape) != 3 or int(t.shape[2]) != self.n_expert for t in ts):
-                raise ConvertError("layer %d: an expert tensor is not [*, *, %d] of whole blocks" % (l, self.n_expert))
-            per = [t.expected_bytes() // self.n_expert for t in ts]
-            blob = sum(per)
-            self.layout.append((l, ts[0].type_id, ts[2].type_id, offset, blob, names, ts[1].type_id))
+            g, d = T[gu], T[dn]
+            if g.type_id != d.type_id:
+                raise ConvertError("%s is type %d and %s is type %d; one blob needs one type"
+                                   % (gu, g.type_id, dn, d.type_id))
+            if g.type_id not in FUSED_TYPES:
+                raise ConvertError("%s is type %d: the interleaved gate_up experts are supported as NVFP4 (40), "
+                                   "Q8_0 (8) or BF16 (30)" % (gu, g.type_id))
+            for n, t in ((gu, g), (dn, d)):
+                if len(t.shape) != 3 or int(t.shape[2]) != self.n_expert:
+                    raise ConvertError("%s is not [*, *, %d]" % (n, self.n_expert))
+            h, two_ff = int(g.shape[0]), int(g.shape[1])
+            ff = two_ff // 2
+            if two_ff != 2 * ff or int(d.shape[0]) != ff or int(d.shape[1]) != h:
+                raise ConvertError("layer %d: gate_up is [%d, %d] and down is [%d, %d]; not one expert blob shape"
+                                   % (l, h, two_ff, int(d.shape[0]), int(d.shape[1])))
+            if g.type_id == NVFP4:
+                names_f = (gu, dn, gs, ds)
+                for n in (gs, ds):
+                    if n not in T or tuple(T[n].shape) != (self.n_expert,):
+                        raise ConvertError("%s: one F32 scale per expert is needed beside the NVFP4 gate_up" % n)
+            else:
+                names_f = (gu, dn)
+            out_type = 40 if (g.type_id == 8 and NVFP4_FOR_Q8_EXPERTS) else g.type_id
+            per_gu = 2 * ff * fused_row_bytes(out_type, h)
+            per_dn = h * fused_row_bytes(out_type, ff)
+            src_gu = 2 * ff * fused_row_bytes(g.type_id, h)
+            src_dn = h * fused_row_bytes(g.type_id, ff)
+            if g.expected_bytes() // self.n_expert != src_gu or d.expected_bytes() // self.n_expert != src_dn:
+                raise ConvertError("layer %d: the %d-byte blocks do not cover %d values of hidden size"
+                                   % (l, g.type_id, h))
+            self.fused.add(l)
+            blob = per_gu + per_dn + FUSED_TYPES[out_type][2]
+            self.layout.append((l, out_type, out_type, offset, blob, names_f, out_type))
             offset += blob * self.n_expert
         self.total = offset
 
     def layout_text(self) -> bytes:
-        """v5; v7 (a sixth column, the up rows' type) only when a layer's gate and up differ in type, so every other
-            model stays readable by engines from before v7."""
+        """v6 when the experts are NVFP4 blobs with the FP32 tail; v5 otherwise; v7 (a sixth column, the up rows'
+            type) only when a layer's gate and up differ in type, so every other model stays readable by engines
+            from before v7."""
+        if self.fused and any(gt == NVFP4 for _, gt, _, _, _, _, _ in self.layout):
+            return nvfp4_layout_text(self.n_expert, self.total,
+                                     [(l, gt, dt, off, blob) for l, gt, dt, off, blob, _, _ in self.layout])
         mixed = any(gt != ut for _, gt, _, _, _, _, ut in self.layout)
         if not mixed:
             head = ("# experts v5: layer gu_type d_type offset blob_bytes (n_expert %d, total %d)\n"
@@ -333,13 +388,78 @@ class Experts:
     def chunks(self, group: int = 32):
         """The blobs layer by layer, `group` experts at a time: each expert is [gate | up | down] of its slices."""
         for l, gt, dt, off, blob, names, _ in self.layout:
+            if l in self.fused:
+                yield from self._fused_chunks(names, group)
+                continue
             arrays = [self.model.bytes(n).reshape(self.n_expert, -1) for n in names]
             for s in range(0, self.n_expert, group):
                 yield np.concatenate([a[s:s + group] for a in arrays], axis=1).tobytes()
 
+    def _fused_chunks(self, names, group: int):
+        """One interleaved gate_up tensor split back into gate rows then up rows, with the FP32 tail after down."""
+        gu, dn = names[0], names[1]
+        T = {n: w[1] for n, w in self.model.where.items()}
+        ty = T[gu].type_id
+        h, two_ff = int(T[gu].shape[0]), int(T[gu].shape[1])
+        ff = two_ff // 2
+        rb_h, rb_ff = fused_row_bytes(ty, h), fused_row_bytes(ty, ff)
+        g = np.asarray(self.model.bytes(gu)).reshape(self.n_expert, 2 * ff, rb_h)
+        d = np.asarray(self.model.bytes(dn)).reshape(self.n_expert, h, rb_ff)
+        s_gu = s_dn = None
+        if len(names) == 4:                      # NVFP4: one FP32 scale per expert, repeated for gate and up
+            s_gu = np.asarray(self.model.bytes(names[2]), dtype=np.uint8).view("<f4")
+            s_dn = np.asarray(self.model.bytes(names[3]), dtype=np.uint8).view("<f4")
+            if not (np.isfinite(s_gu).all() and np.isfinite(s_dn).all() and (s_gu > 0).all() and (s_dn > 0).all()):
+                raise ConvertError("a per-expert NVFP4 scale is not finite and positive")
+        nvfp4_out = ty == 8 and NVFP4_FOR_Q8_EXPERTS
+        for s in range(0, self.n_expert, group):
+            out = []
+            for e in range(s, min(s + group, self.n_expert)):
+                if nvfp4_out:
+                    gb, gs_g = _q8_to_nvfp4(g[e], 2 * ff, h)
+                    db, gs_d = _q8_to_nvfp4(d[e], h, ff)
+                    out.append(gb)
+                    out.append(db)
+                    out.append(np.array([gs_g, gs_g, gs_d, 0.0], dtype="<f4").tobytes())
+                else:
+                    half = g.shape[1] // 2
+                    out.append(g[e, :half].tobytes())    # gate: the first half of gate_up
+                    out.append(g[e, half:].tobytes())    # up:   the second half
+                    out.append(d[e].tobytes())
+                    if s_gu is not None:
+                        out.append(np.array([s_gu[e], s_gu[e], s_dn[e], 0.0], dtype="<f4").tobytes())
+            yield b"".join(out)
+
 
 NVFP4 = 40
 NVFP4_TAIL = 16          # per expert, after down: FP32 {s_gate, s_up, s_down, 0}
+# ggml type -> (values a block, bytes a block, tail). 30 is BF16: one 2-byte "block" per value, no tail, so a
+# BF16 expert layer stays lossless in the blob (the UD GGUFs upsize 4 of their 24 MoE layers to BF16).
+FUSED_TYPES = {40: (64, 36, NVFP4_TAIL), 8: (32, 34, 0), 30: (1, 2, 0)}
+# Q8_0 expert layers can be rounded to NVFP4 on the way into the blob (the engine's Q8_0-MoE path does not serve
+# this model correctly; this is a diagnostic switch, not a default)
+NVFP4_FOR_Q8_EXPERTS = False
+
+
+def _q8_to_nvfp4(slab: np.ndarray, rows: int, cols: int):
+    """One expert's Q8_0 rows -> NVFP4 blocks in Basalt's layout, with the tensor scale that goes in the tail."""
+    import checkpoint as C
+    import checkpoint_qwen35 as Q
+    b = np.asarray(slab, dtype=np.uint8).reshape(rows, cols // 32, 34)
+    d = b[:, :, :2].copy().view("<f2").astype(np.float32)
+    q = b[:, :, 2:].view(np.int8).astype(np.float32)
+    x = (q * d).reshape(rows, cols).astype(np.float32)
+    gs = Q.fp4q_global(float(np.abs(x).max()))
+    codes, sc = Q.fp4q_rows(x, gs)
+    return C.nvfp4_rows(codes, sc).tobytes(), gs
+
+
+def fused_row_bytes(type_id: int, n: int) -> int:
+    """Bytes of one row of `n` values in a block-quantized expert tensor."""
+    values, block, _ = FUSED_TYPES[type_id]
+    if n % values:
+        raise ConvertError("a row of %d values is not whole %d-value blocks" % (n, values))
+    return n // values * block
 
 
 def nvfp4_row_bytes(n: int) -> int:

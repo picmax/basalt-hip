@@ -34,6 +34,12 @@ void native_expert_grouped_bf16(const NativeExpertLayout& L, const uint8_t* base
                                 int64_t ld_act, float* gate, int64_t ld_gate, float* up, int64_t ld_up, float* h,
                                 int64_t ld_h, float* out, int64_t ld_out, void* stream, int64_t grid_groups);
 
+
+/// Diagnostic: a deterministic checksum of a buffer (fixed block tree over thread-strided partials), written to
+/// `out` on the device so it can be taken from inside a captured graph and read after the replay.
+void ck_sum_f32(const float* x, int64_t n, double* out, void* stream);
+void ck_sum_i32(const int32_t* x, int64_t n, double* out, void* stream);
+
 /// The scratch bytes that fit gate, up and h for `entries` rows of `n_ff` (the same three float arrays the
 /// grouped kernel's scratch starts with).
 size_t native_expert_bf16_scratch_bytes(int64_t entries, int64_t n_ff);

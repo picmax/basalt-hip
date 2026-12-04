@@ -33,6 +33,7 @@ struct LayerWeights {
     uint8_t* out_fp8 = nullptr;              ///< Pre-quantized E4M3 [n_embd][out_dim]
     float* out_fp8_scale = nullptr;          ///< Per-row FP32 scales [n_embd]
     void* proj_q8_soa = nullptr;             ///< Lossless SoA Q8_0 [kProj or kProj/2][n_embd] for decode
+    uint16_t* proj_bf16 = nullptr;           ///< BF16 [kProj][n_embd] trunk copy, BASALT_TRUNK_BF16=1 (decode)
     void* out_q8_soa = nullptr;              ///< Lossless SoA Q8_0 [n_embd][out_dim] for decode
     uint8_t* proj_fp8_full = nullptr;        ///< Full-width E4M3 [kProj][n_embd] for PP2 prefill
     float* proj_fp8_scale_full = nullptr;    ///< Per-row FP32 scales [kProj]
@@ -45,6 +46,7 @@ struct LayerWeights {
     uint8_t* experts_fp8 = nullptr;          ///< Pre-quantized E4M3 MoE experts (gate, up, down) for Q8_0 layers
     size_t expert_fp8_stride = 0;            ///< 3 * F * E bytes per expert
     unsigned long long* blob_table_fp8 = nullptr;   ///< device [n_expert]: each expert's address in `experts_fp8`
+
     bool nvfp4_soa_ = false;                 ///< true when NVFP4 experts were repacked in-place to gfx1201 SoA layout
     uint16_t* router_bf16 = nullptr;         ///< Optional BF16 shadow router weight [n_expert][n_embd]
 #endif
@@ -221,6 +223,8 @@ private:
     float* msg_queries_ = nullptr;
     model::LoadRequest flags_;
     int device_ = 0, fd_ = -1;
+    bool trunk_bf16_ = false;                 ///< BASALT_TRUNK_BF16=1: the pack's trunk is BF16
+    bool bf16_decode_ = false;                ///< ...and decode uses it (BASALT_TRUNK_BF16=2: convert only)
     bool fp8_ = false, int8_ = false;
     int64_t ctx_ = kDefaultContext;
     core::KvPool kv_pool_[2];

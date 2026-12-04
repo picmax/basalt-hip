@@ -1651,3 +1651,22 @@ void attn_gate_bf16(const float* attn, const uint16_t* q_full, int64_t T, int n_
 }
 
 }  // namespace basalt::kernels
+
+// ---- q8_1 activations back to fp32 -------------------------------------------------------------------------------
+namespace basalt::kernels {
+struct __align__(4) q8_1_block_local { __half d; __half s; int8_t qs[32]; };   // ggml block_q8_1
+__global__ void dequant_q8_1_rows_kernel(const q8_1_block_local* __restrict__ xq, float* __restrict__ out, long long n) {
+    const long long i = (long long) blockIdx.x * (long long) blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const q8_1_block_local* b = xq + (i >> 5);
+    const float d = __half2float(b->d);
+    out[i] = d * (float) b->qs[i & 31];
+}
+
+void dequant_q8_1_rows(const void* xq, float* out, int64_t n, void* stream) {
+    if (xq == nullptr || out == nullptr || n <= 0) return;
+    const long long total = (long long) n;
+    const unsigned blocks = (unsigned) ((total + 255) / 256);
+    dequant_q8_1_rows_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const q8_1_block_local*>(xq), out, total);
+}
+}  // namespace basalt::kernels

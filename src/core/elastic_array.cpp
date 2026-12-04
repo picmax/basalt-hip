@@ -3,6 +3,7 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/log.hpp"
 
 #include <cuda_runtime.h>
 
@@ -92,6 +93,12 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err) 
     if (!h) {   // any failure but a clean out-of-memory may leave the range mapped untracked
         unusable_ = !out_of_memory_;
         err = out_of_memory_ ? "out of device memory for the array" : "the array's new backing could not be mapped";
+        uint64_t free_b = 0, total_b = 0;
+        std::string why;
+        if (device_memory(-1, free_b, total_b, why))
+            log::info("basalt vmm", "map of %.1f MiB at byte %.1f of %.1f MiB reserved failed (%s); the device has %.0f of %.0f MiB free",
+                      (double) n / 1048576.0, (double) backed_ / 1048576.0, (double) reserved_ / 1048576.0, err.c_str(),
+                      (double) free_b / 1048576.0, (double) total_b / 1048576.0);
         return false;
     }
     bool idle = false;

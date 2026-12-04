@@ -13,7 +13,7 @@
     python3 tools/convert/convert.py --sections-from DEEPSEEK.basalt --checkpoint DIR --out MODEL.basalt [--stream-shards] \\
         [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--name NAME] [--workers N] [--force]
-    python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--trunk bf16] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint ERNIE55_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
 
 Inputs
@@ -77,6 +77,8 @@ From an Inkling 2 checkpoint (no --sections-from; tools/convert/checkpoint_inkli
                      tower, mtp.safetensors beside the shards)
   --dflash2 DIR      a DFlash 2 block drafter for Inkling 2 (incoai/Inkling-2-Mini-DFlash2), embedded as dflash2.*
                      tensors in place of dspark.*
+  --trunk bf16       store the fused attention projections (q, k, v, output, gate, rel, sink) BF16 instead of Q8_0,
+                     a lossless trunk: decode reads 2x the trunk bytes (the engine keeps a Q8_0 copy for the rest)
 
 From an ERNIE-5.5-Flash checkpoint (no --sections-from; tools/convert/checkpoint_ernie55.py)
   --checkpoint DIR   Baidu's ERNIE-5.5-Flash-Preview checkpoint (baidu/ERNIE-5.5-Flash-Preview): MXFP4 routed experts
@@ -114,6 +116,7 @@ import gc
 import hashlib
 import json
 import math
+import numpy as np
 import os
 import re
 import struct
@@ -133,6 +136,36 @@ from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, ModelWriter, Stre
 FINGERPRINT_BYTES = 64 << 20
 
 QWEN = A.for_architecture("qwen4exp")
+
+
+def copy_base_tensors(pack_path, base_meta, *prefixes):
+    """Tensors the base pack carries inside its `gguf` section that this file has no source for - the DFlash 2
+    drafter. Copied byte for byte so both engines draft with the same weights."""
+    out = []
+    with open(pack_path, "rb") as f:
+        head = f.read(64)                    # magic[8] version[4] sections[4] file_bytes[8] reserved[40]
+        if head[:8] != b"BASALTMF":
+            die(f"{pack_path}: not a basalt pack")
+        _ver, n_sec, _total = struct.unpack("<IIQ", head[8:24])
+        gguf = None
+        for _ in range(n_sec):
+            e = f.read(128)                  # name[64] offset[8] size[8] sha256[32] pad[16]
+            name = e[:64].split(b"\0", 1)[0].decode()
+            off, _size = struct.unpack("<QQ", e[64:80])
+            if name == "gguf":
+                gguf = off
+        if gguf is None:
+            return out
+        for name, ent in (base_meta.get("tensors") or {}).items():
+            if not name.startswith(prefixes):
+                continue
+            f.seek(gguf + ent["offset"])
+            blob = f.read(ent["bytes"])
+            if len(blob) != ent["bytes"]:
+                die(f"{pack_path}: short read on {name}")
+            out.append((name, blob, ent["type"], ent["type_id"], ent["shape"]))
+    return out
+
 
 
 def model_license(kv: dict) -> dict:
@@ -421,6 +454,21 @@ def convert(a) -> None:
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
                               size_of=lambda name, t: arch.own_section_bytes(name, t))
         kv, tensors = source_tensors(model, arch.own_sections)
+        if kv.get("general.architecture") == "inkling2_loop":
+            # llama.cpp names the current Inkling-2 revision `inkling2_loop` and prefixes its metadata with it; the pack
+            # format and the server's dialect table call the architecture `inkling2`, so every such key moves.
+            kv = {("inkling2." + k[len("inkling2_loop."):] if k.startswith("inkling2_loop.") else k): v
+                  for k, v in kv.items()}
+            kv["general.architecture"] = "inkling2"
+            # llama.cpp stores part of the geometry once per layer; the pack format keeps one number. A key whose
+            # per-layer values agree collapses to that value; a bool array (the sliding-window pattern) or a list
+            # that varies is left as it is.
+            for key in [k for k in kv if k.startswith("inkling2.")]:
+                v = kv[key]
+                if (isinstance(v, list) and v and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v)
+                        and all(x == v[0] for x in v)):
+                    kv[key] = v[0]
+
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
             arch.check(kv, own)
@@ -439,6 +487,33 @@ def convert(a) -> None:
         else:
             dense = S.Dense(model, a.compat_bf16, arch)
             experts = S.Experts(model)
+        # A tensor the engine reads in a float form but that must stay in the `gguf` section (Inkling's embedding and
+        # head: the loader looks them up in meta.tensors) is re-encoded here, in place of the source's blocks.
+        regraded = {}
+        for name, _path, _off, _size, t in tensors:
+            form = getattr(arch, "gguf_regrade", {}).get(re.sub(r"^blk\.\d+\.", "", name))
+            if form is None:
+                continue
+            if form == "F32T":
+                # the GGUF keeps the relative-position bias as [states, extent]; the engine reads [extent, states]
+                arr = np.frombuffer(model.bytes(name), dtype="<f4").reshape(int(t.shape[1]), int(t.shape[0])).T
+                got = ("2", np.ascontiguousarray(arr).tobytes(), arr.nbytes, {"method": "transposed", "exact": True,
+                                                                          "max_abs_err": 0.0, "src_type": "F32",
+                                                                          "dst_type": "F32"})
+            else:
+                got = S.convert_tensor(name, t.type_name, model.bytes(name), True, arch)
+            if isinstance(got, str):
+                raise S.ConvertError(got)
+            _kind, data, _dst, rec = got
+            rows = getattr(arch, "gguf_regrade_rows", lambda n, k: None)(name, kv)
+            if rows and len(t.shape) > 1 and int(t.shape[1]) > rows:
+                data = np.frombuffer(bytes(data), dtype=np.uint8).reshape(int(t.shape[1]), -1)[:rows].tobytes()
+            shape = [int(d) for d in t.shape]
+            if rows and len(t.shape) > 1 and int(t.shape[1]) > rows:
+                shape = [shape[0], rows] + shape[2:]
+            # F32T is a wire form, not a ggml type: the tensor is written as F32 and must be labelled F32
+            _ty = "F32" if form == "F32T" else form
+            regraded[name] = (bytes(data), _ty, {"BF16": 30, "Q8_0": 8, "F32": 0, "F16": 1}[_ty], rec, shape)
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
@@ -478,9 +553,29 @@ def convert(a) -> None:
             job.chunks("experts", experts.chunks(), experts.total)
             job.bytes("experts.layout", experts.layout_text())
             t = time.time()
-            offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
+            drafter = copy_base_tensors(a.sections_from, base_meta, "dflash2.", "dfly2.") \
+                if base is not None and base_meta else []
+            parts = [regraded[n][0] if n in regraded else (src, off, size) for n, src, off, size, _ in tensors]
+            parts += [d[1] for d in drafter]
+            offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             tensor_offsets = dict(zip((x[0] for x in tensors), offs))
+            for (nm, _b, _ty, _ti, _sh), o in zip(drafter, offs[len(tensors):]):
+                tensor_offsets[nm] = o
+            if drafter:   # the source GGUF ships no drafter metadata; without it the engine reads no drafter at all
+                kv.update({k: v for k, v in (base_meta.get("gguf_kv") or {}).items()
+                           if k.startswith("inkling2.dflash2.")})
+            if base is not None and base_meta:
+                # runtime keys the GGUF does not carry. unsloth's quant drops the experts' softcaps, and the engine
+                # then takes the uncapped MoE path: 6,727 -> 8,855 tok/s on a 15.4K read, and the model is wrong too
+                # (the caps are part of forward()). Copy them from the pack that has them.
+                carried = {k: v for k, v in (base_meta.get("gguf_kv") or {}).items()
+                           if k in ("inkling2.expert_gate_softcap", "inkling2.expert_up_softcap",
+                                    "inkling2.image_token_id") and k not in kv}
+                if carried:
+                    kv.update(carried)
+                    print(f"carried {len(carried)} runtime key(s) from {Path(str(a.sections_from)).name}: "
+                          f"{', '.join(sorted(carried))}")
             own_entries = {}
             copied = []
             for name, section in arch.own_sections.items():
@@ -574,13 +669,23 @@ def convert(a) -> None:
             sources = [source_record(p) for p in model.paths + ([mmproj] if vision and base is None else []) + ([dspark] if dspark else [])]
             meta = {
                 "format": "basalt", "version": 2, "name": a.name,
+                "arch": kv.get("general.architecture"),
                 "converter": {"tool": "tools/convert/convert.py"},
                 "sources": sources,
                 "gguf_kv": kv,
-                "tensors": {**{n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
-                                   "bytes": nb, "offset": tensor_offsets[n]}
-                               for n, _, _, nb, t in tensors}, **own_entries},
-                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records},
+                "tensors": {**{n: ({"type": regraded[n][1], "type_id": regraded[n][2],
+                                    "shape": regraded[n][4], "bytes": len(regraded[n][0]),
+                                    "offset": tensor_offsets[n]} if n in regraded else
+                                   {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
+                                    "bytes": nb, "offset": tensor_offsets[n]})
+                               for n, _, _, nb, t in tensors},
+                            **{nm: {"type": ty, "type_id": ti, "shape": sh, "bytes": len(b),
+                                   "offset": tensor_offsets[nm]} for nm, b, ty, ti, sh in drafter},
+                            **own_entries},
+                "conversions": {"compat_bf16": a.compat_bf16,
+                                "tensors": dense.records + [{"name": n, "shard": "gguf", "src_type": None,
+                                                             "dst_type": regraded[n][1], "method": "re-encoded in gguf",
+                                                             **(regraded[n][3] or {})} for n in regraded]},
                 "license": arch.license(kv),
                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
                 "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),
@@ -592,7 +697,13 @@ def convert(a) -> None:
                 **({"dspark": dspark_record(dspark)} if dspark else {}),
                 **({"dspark": base_meta["dspark"]} if base is not None and "dspark" in base_meta else {}),
                 **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
+                **({k: base_meta[k] for k in ("dflash2", "vision") if k in base_meta} if base is not None else {}),
             }
+            # a revision that renamed a tensor: publish it under the engine's name too (same bytes, same offset)
+            for _n in list(meta["tensors"]):
+                _a = getattr(arch, "gguf_alias", lambda x: None)(_n)
+                if _a:
+                    meta["tensors"]["blk." + _n.split(".")[1] + "." + _a] = dict(meta["tensors"][_n])
             if mtp_gguf is not None:
                 meta["mtp"] = {"source": "gguf", "layers": mtp_ids, "format": "as stored in the GGUF",
                                "sections": ["mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout"],
@@ -923,6 +1034,10 @@ def main():
                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors")
     ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
                     "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
+    ap.add_argument("--trunk", choices=("q8", "bf16"),
+                    help="with an inkling2 --checkpoint: store the fused attention projections (q, k, v, output, gate, "
+                         "rel, sink) as BF16 instead of Q8_0, so the pack carries a lossless trunk; decode then reads "
+                         "twice the trunk bytes (the engine keeps a Q8_0 copy for the other paths)")
     ap.add_argument("--head", choices=("fp8", "nvfp4"),
                     help="with a qwen35 --checkpoint whose head is BF16: round it to FP8 rows with a scale per row "
                          "(default) or to NVFP4")
@@ -930,6 +1045,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
     a = ap.parse_args()
+    a.trunk_bf16 = (a.trunk == "bf16")
     if a.into or a.roll_back or a.undo_dir:
         if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
             ap.error("--into takes --undo-dir and one of --dspark, --dfly or --roll-back, and nothing else")
@@ -989,6 +1105,8 @@ def main():
             return
         if a.dflash2:
             ap.error("--dflash2 goes with an inkling2 checkpoint; use --drafter for qwen35")
+        if a.trunk:
+            ap.error("--trunk goes with an inkling2 checkpoint")
         if checkpoint_model_type(Path(a.checkpoint)) == "ernie5_5_moe":
             if a.drafter or a.head:
                 ap.error("--drafter and --head go with a qwen35 checkpoint")

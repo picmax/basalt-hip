@@ -1148,6 +1148,7 @@ public:
         ex_scr_bytes = std::max(ex_scr_bytes, fp8_moe_coda_decode_scratch_bytes((int) pairs));
 #endif
         ex_scr_ = alloc(ex_scr_bytes, ok);
+        ck_ = (double*) alloc(sizeof(double) * 5 * std::max<size_t>(1, g_.visits.size()), ok);
         ex_rows_ = f(pairs * E);
 #if defined(BASALT_HIP)
         ex_done_ = (int32_t*) alloc(16, ok);
@@ -1543,6 +1544,18 @@ public:
             }
         }
         const cudaError_t e0 = synced0 ? cudaSuccess : cudaStreamSynchronize(stream_);
+        if (std::getenv("BASALT_CK_STEP") != nullptr) {
+            (void) cudaStreamSynchronize(stream_);   // the graph wrote the checksums; read them here
+            const size_t nv = g_.visits.size();
+            std::vector<double> h(5 * nv, 0.0);
+            if (cudaMemcpy(h.data(), ck_, h.size() * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                for (size_t i = 0; i < nv; ++i)
+                    std::fprintf(stderr, "[ck] step %d vi %zu pos %.0f tok %.0f ids %.9e nrm %.9e ex %.9e\n",
+                                 ck_step_, i, h[5 * i], h[5 * i + 4], h[5 * i + 1], h[5 * i + 2], h[5 * i + 3]);
+                std::fflush(stderr);
+            }
+            ++ck_step_;
+        }
         cudaError_t e1 = cudaSuccess;
 #if defined(BASALT_HIP)
         if (tp2_ && !(synced0 && head_rows_ > 0)) {
@@ -2967,6 +2980,13 @@ private:
         }
         const int pairs = rows * g_.n_used;
         const int grid_groups = std::min(pairs, g_.n_expert);
+        static const bool ck_step = std::getenv("BASALT_CK_STEP") != nullptr;
+        if (ck_step) {   // keyed by the position of the window's last row, so runs align on token, not on step
+            bk::ck_sum_i32(pos_d_ + (rows - 1), 1, ck_ + (size_t) vi * 5 + 0, stream_);            // that row's position
+            bk::ck_sum_i32(ids_ + (int64_t) (rows - 1) * g_.n_used, (int64_t) g_.n_used,
+                           ck_ + (size_t) vi * 5 + 1, stream_);                                    // its route plan
+            bk::ck_sum_i32(tok_d_ + (rows - 1), 1, ck_ + (size_t) vi * 5 + 4, stream_);            // the token in it
+        }
         if (w.gu_type == kTypeBF16 && w.d_type == kTypeBF16) {
             // the wide layers: float activations (nrm, before the q8_1 rounding), gate/up/h from the scratch
             bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
@@ -2991,6 +3011,11 @@ private:
             L.up_softcap = g_.up_softcap;
             bk::native_expert_grouped(L, ex_ptr_, ex_start_, ex_ng_, ex_dst_, ex_tok_, grid_groups, pairs, xq_[0], ex_scr_,
                                       ex_rows_, stream_);
+        }
+        if (ck_step) {
+            bk::ck_sum_f32(nrm + (size_t) (rows - 1) * E, E, ck_ + (size_t) vi * 5 + 2, stream_); // what they read
+            bk::ck_sum_f32(ex_rows_ + (size_t) (rows - 1) * g_.n_used * E, (int64_t) g_.n_used * E,
+                           ck_ + (size_t) vi * 5 + 3, stream_);                                   // what they wrote
         }
 #endif
         MoeFinish mf;
@@ -5181,6 +5206,8 @@ private:
     uint32_t* ex_tally_ = nullptr;           // [layer][expert] the card's running count of each expert's lookups
     unsigned long long* rec_blobs_ = nullptr;   // [visit][kAheadExperts] the experts each visit took in the last window
     int32_t* rec_n_ = nullptr;                  // [visit] how many
+    double* ck_ = nullptr;                      // BASALT_CK_STEP: per-visit checksums, filled inside the graph
+    mutable int ck_step_ = 0;
     cudaStream_t ra_st_ = nullptr;              // the side stream (the read-ahead, the guesses), its fork and join events
     cudaEvent_t ra_ev_ = nullptr, ra_join_ = nullptr, gs_ev_ = nullptr;   // gs_ev_: a guess is in
     bool ra_on_ = false;
