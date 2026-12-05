@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/log.hpp"
+#include "basalt/kernels/hip_wmma.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -47,17 +48,45 @@ __host__ __device__ constexpr int vector_index(int row, int col) { return row * 
 __host__ __device__ constexpr int square_index(int row, int col) { return row * CK + (col ^ (((row >> 1) & 3) * 4)); }
 __device__ __forceinline__ int value_index(int row, int col) { return row * DV + (col ^ ((row & 3) * 8)); }
 
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) (uintptr_t) p; }
+#else
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+#endif
 __device__ __forceinline__ float ex2(float x) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return exp2f(x);
+#else
     float y;
     asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
     return y;
+#endif
 }
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
+#if defined(__HIP_PLATFORM_AMD__)
+    uint32_t h, l;
+    __builtin_memcpy(&h, &hi, 4);
+    __builtin_memcpy(&l, &lo, 4);
+    const uint32_t hb = (h + 0x8000u + ((h >> 16) & 1u)) >> 16;   // round to nearest even
+    const uint32_t lb = (l + 0x8000u + ((l >> 16) & 1u)) >> 16;
+    return (hb << 16) | (lb & 0xffffu);
+#else
     uint32_t out;
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(out) : "r"(__float_as_uint(hi)), "r"(__float_as_uint(lo)));
     return out;
+#endif
 }
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ void ldsm_x2(unsigned& r0, unsigned& r1, unsigned a) {
+    basalt::kernels::hip_wmma::ldsm_x2(r0, r1, (const void*) (uintptr_t) a);
+}
+__device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
+    basalt::kernels::hip_wmma::ldsm_x4(r0, r1, r2, r3, (const void*) (uintptr_t) a);
+}
+__device__ __forceinline__ void ldsm_x4_t(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
+    basalt::kernels::hip_wmma::ldsm_x4_t(r0, r1, r2, r3, (const void*) (uintptr_t) a);
+}
+#else
 __device__ __forceinline__ void ldsm_x2(unsigned& r0, unsigned& r1, unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
 }
@@ -69,25 +98,60 @@ __device__ __forceinline__ void ldsm_x4_t(unsigned& r0, unsigned& r1, unsigned& 
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
 }
+#endif
 __device__ __forceinline__ void mma_bf16(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                          unsigned b1) {
+#if defined(__HIP_PLATFORM_AMD__)
+    basalt::kernels::hip_wmma::mma_m16n8k16_bf16(c, a0, a1, a2, a3, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ void mma_tf32(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                          unsigned b1) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // No TF32 MMA on RDNA 4.  The same arithmetic, lane by lane: m16n8k8's fragment map is
+    //   A: a0=(g, t) a1=(g, t+4) a2=(g+8, t) a3=(g+8, t+4)      B: b0=(t, g) b1=(t+4, g)
+    //   C: c0=(g, 2t) c1=(g, 2t+1) c2=(g+8, 2t) c3=(g+8, 2t+1)
+    // with g = lane/4, t = lane%4.  tf32 inputs, f32 accumulate: the product the instruction takes.
+    const int L = threadIdx.x & 31, lg = L >> 2, lt = L & 3;
+    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int srca = 4 * lg + (k & 3);
+        const unsigned a_lo = __shfl((k < 4) ? a0 : a1, srca);
+        const unsigned a_hi = __shfl((k < 4) ? a2 : a3, srca);
+        const unsigned b0k = __shfl((k < 4) ? b0 : b1, 4 * (2 * lt) + (k & 3));
+        const unsigned b1k = __shfl((k < 4) ? b0 : b1, 4 * (2 * lt + 1) + (k & 3));
+        s0 += __uint_as_float(a_lo) * __uint_as_float(b0k);
+        s1 += __uint_as_float(a_lo) * __uint_as_float(b1k);
+        s2 += __uint_as_float(a_hi) * __uint_as_float(b0k);
+        s3 += __uint_as_float(a_hi) * __uint_as_float(b1k);
+    }
+    c[0] += s0; c[1] += s1; c[2] += s2; c[3] += s3;
+#else
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ void cp16(void* dst, const void* src, int bytes) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if (bytes > 0) *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
+#endif
 }
 __device__ __forceinline__ void cp8(void* dst, const void* src, int bytes) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if (bytes > 0) *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(src);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
+#endif
 }
 // FP32 or BF16 activations (a dense prompt chunk passes BF16 rows, a caller on the FP32 path FP32)
 __device__ __forceinline__ float ld1(const float* p) { return *p; }
@@ -103,11 +167,16 @@ __device__ __forceinline__ float4 ld4(const __nv_bfloat16* p) {
 }
 __device__ __forceinline__ float2 ld2(const float* p) { return *reinterpret_cast<const float2*>(p); }
 __device__ __forceinline__ float2 ld2(const __nv_bfloat16* p) { return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(p)); }
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ void cp_commit() {}
+template <int N> __device__ __forceinline__ void cp_wait() { __syncthreads(); }
+#else
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n"); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+#endif
 __device__ __forceinline__ float sum16(float v) {
 #pragma unroll
-    for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, 16);
+    for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffffffffffULL, v, o, 16);
     return v;
 }
 
@@ -409,7 +478,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
     const float oc = y[at];
     float sp = oc * oc;
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sp += __shfl_xor_sync(0xffffffffu, sp, o);
+    for (int o = 16; o > 0; o >>= 1) sp += __shfl_xor_sync(0xffffffffffffffffULL, sp, o);
     if ((col & 31) == 0) wsum[col >> 5] = sp;
     __syncthreads();
     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
@@ -449,7 +518,7 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
             oc[k] = y[base + lane + 32 * k];
             float sp = oc[k] * oc[k];
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) sp += __shfl_xor_sync(0xffffffffu, sp, o);
+            for (int o = 16; o > 0; o >>= 1) sp += __shfl_xor_sync(0xffffffffffffffffULL, sp, o);
             w[k] = sp;
         }
         const float ss = w[0] + w[1] + w[2] + w[3];
@@ -470,7 +539,7 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
         }
     }
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffffffffffULL, m, o));
     if (lane == 0) red[warp] = m;
     __syncthreads();
     float amax = 0.0f;

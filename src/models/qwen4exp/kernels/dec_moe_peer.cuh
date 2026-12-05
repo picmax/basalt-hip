@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/dec_moe_peer.cuh - the peer window kernel, on dec_moe.cuh's device code.  One TU a variant (dec_moe_peer_*.cu): this kernel is by far the slowest to compile.
 #pragma once
+#include "basalt/kernels/dm_hip_compat.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -51,9 +52,13 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
     w.mdone_m = a.mix != nullptr ? a.mdone_m : nullptr;
     auto stamp = [&](int s, int i) {
         if (a.stamps_m != nullptr && blockIdx.x == 0 && threadIdx.x == 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+            a.stamps_m[s * 8 + i] = dm_arch_now();
+#else
             unsigned long long t;
             asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
             a.stamps_m[s * 8 + i] = t;
+#endif
         }
     };
     for (int s = 0; s < a.steps; ++s) {
@@ -229,7 +234,11 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
             if (*(volatile unsigned int*) abort != 0u) *(volatile uint32_t*) a.done_m = 0xffffffffu;
             if (a.stamps_m != nullptr) {
                 unsigned long long t;
+#if defined(__HIP_PLATFORM_AMD__)
+                t = dm_arch_now();
+#else
                 asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
                 a.stamps_m[s * 8 + 4] = t;
             }
         }

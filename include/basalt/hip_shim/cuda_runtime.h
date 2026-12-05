@@ -147,6 +147,31 @@ inline cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* numBlocks,
 #define cudaGetLastError hipGetLastError
 #define cudaGetErrorString hipGetErrorString
 
+// The explicit-argument launch form (no <<<>>>): HIP keeps the same runtime entry point.
+#define cudaMemcpy2DAsync hipMemcpy2DAsync
+#define cudaMemcpy3DAsync hipMemcpy3DAsync
+#define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
+#define cudaGraphInstantiateFlagUseNodePriority hipGraphInstantiateFlagUseNodePriority
+#define cudaGraphUpload hipGraphUpload
+#define cudaMemcpyPeer hipMemcpyPeer
+#define cudaDeviceScheduleSpin hipDeviceScheduleSpin
+#define cudaDeviceMapHost hipDeviceMapHost
+#define cudaStreamLegacy hipStreamLegacy
+#define cudaStreamPerThread hipStreamPerThread
+// this build is not CUDA: the version guards take their pre-12 branches
+#undef CUDART_VERSION
+#define CUDART_VERSION 0
+#define cudaPeekAtLastError hipPeekAtLastError
+#define cudaGetSymbolAddress hipGetSymbolAddress
+#define cudaMemoryTypeDevice hipMemoryTypeDevice
+#define cudaFuncAttributePreferredSharedMemoryCarveout hipFuncAttributePreferredSharedMemoryCarveout
+#define cudaDevAttrMaxSharedMemoryPerBlock hipDeviceAttributeMaxSharedMemoryPerBlock
+
+inline cudaError_t cudaLaunchKernel(const void* func, dim3 grid, dim3 block, void** args, size_t shared,
+                                    cudaStream_t stream) {
+    return hipLaunchKernel(func, grid, block, args, shared, stream);
+}
+
 inline cudaError_t cudaInitDevice(int device, unsigned int /*deviceFlags*/, unsigned int /*flags*/) {
     int prev = 0;
     const cudaError_t g = hipGetDevice(&prev);

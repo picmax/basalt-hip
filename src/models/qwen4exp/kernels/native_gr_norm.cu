@@ -37,7 +37,7 @@ namespace {
 __device__ __forceinline__ float norm_warp_sum(float value) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
+        value += __shfl_xor_sync(0xffffffffffffffffULL, value, offset, 32);
     }
     return value;
 }

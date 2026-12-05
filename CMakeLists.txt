@@ -73,7 +73,9 @@ if(BASALT_BACKEND STREQUAL "HIP")
   add_compile_definitions(BASALT_HIP=1 __HIP_PLATFORM_AMD__=1)
   string(APPEND CMAKE_HIP_FLAGS " -DOCML_BASIC_ROUNDED_OPERATIONS -include \"${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/hip_shim/cuda_runtime.h\"")
   set(_gpu_runtime_target basalt_hip_runtime)
-  set(_gpu_blas_target "")
+  find_package(hipblas REQUIRED)
+  find_package(hipblaslt REQUIRED)
+  set(_gpu_blas_target roc::hipblas)
   set(_gpu_include_directories ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/hip_shim /opt/rocm/include)
 else()
 # the CUDA language gives the .cu compile rules but not the imported targets, so `CUDA::cudart` is brought in
@@ -120,8 +122,9 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/platform.cmake)
 
 # BASALT_MODELS: which models this build contains (required).
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/models.cmake)
-if(BASALT_BACKEND STREQUAL "HIP" AND NOT BASALT_MODELS STREQUAL "inkling2")
-  message(FATAL_ERROR "BASALT_BACKEND=HIP currently supports only BASALT_MODELS=inkling2 (got '${BASALT_MODELS}')")
+if(BASALT_BACKEND STREQUAL "HIP" AND NOT BASALT_MODELS STREQUAL "inkling2"
+   AND NOT BASALT_MODELS MATCHES "^qwen4exp(:?)$" AND NOT BASALT_MODELS MATCHES "^inkling2;qwen4exp$")
+  message(STATUS "basalt: HIP build is only validated for inkling2 and qwen4exp (got '${BASALT_MODELS}')")
 endif()
 
 # The application manifest, for every program that names a file path in its command line. Windows decodes argv and
@@ -717,6 +720,8 @@ set(_kernels_hip_sources
   src/kernels/cuda/wait_abort.cu
   src/kernels/cuda/iq_kernels.cu
   src/kernels/cuda/gdn_commit.cu
+  src/kernels/cuda/gdn_window.cu
+  src/kernels/cuda/gdn_prompt.cu
   src/kernels/cuda/dense_ops.cu
   src/kernels/cuda/gqa_attn.cu
   src/kernels/cuda/nvfp4_planes.cu
@@ -2096,8 +2101,10 @@ if(MSVC)
   target_compile_options(mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
 endif()
 target_link_libraries(mmq PUBLIC ggml_quants core ${_gpu_runtime_target})
-if(BASALT_BACKEND STREQUAL "CUDA")
-  # multi-GPU: a second card's share of a prompt chunk's routed experts, on the MMQ products
+if(BASALT_BACKEND STREQUAL "CUDA" OR BASALT_MODEL_QWEN4EXP)
+  # multi-GPU: a second card's share of a prompt chunk's routed experts, on the MMQ products.
+  # Built for HIP too when qwen4exp is in the build: its prompt path links this library, and the single-card
+  # configuration never reaches the peer code (the device count gates it at run time).
   add_library(peer_share STATIC src/prefill/peer_share.cpp)
   target_include_directories(peer_share PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
   target_link_libraries(peer_share PUBLIC mmq kernels ${_gpu_runtime_target})
@@ -2148,6 +2155,10 @@ if(BASALT_BACKEND STREQUAL "CUDA")
 endif()
 target_include_directories(window_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(window_gemm PUBLIC core ${_gpu_runtime_target})
+if(BASALT_MODEL_QWEN4EXP)
+  # the model's recurrence stage is window_gemm's gdn_* entry points
+  target_link_libraries(model_qwen4exp_engine PUBLIC window_gemm)
+endif()
 if(BASALT_BACKEND STREQUAL "HIP")
   set_source_files_properties(src/prefill/moe_fp4_hip.cu src/prefill/q8_0_hip.cu src/prefill/moe_mxfp8_hip.cu PROPERTIES LANGUAGE HIP)
   add_library(prefill_fp4 STATIC src/kernels/hip_stubs/prefill_fp4_stub.cpp src/prefill/moe_fp4_hip.cu src/prefill/q8_0_hip.cu)

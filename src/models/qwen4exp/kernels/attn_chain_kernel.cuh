@@ -65,14 +65,26 @@ template <int FO, typename F> __device__ __forceinline__ void by_to(int ty, F f)
     if constexpr (FO == 0) by_type(ty, f); else f(std::integral_constant<int, FO>());
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ unsigned ldacq(const unsigned* p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+__device__ __forceinline__ void redrel(unsigned* p) { __atomic_fetch_add(p, 1u, __ATOMIC_RELEASE); }
+// AMD has no named barriers: a workgroup barrier is the whole-block form (these blocks run their full width).
+__device__ __forceinline__ void cbar() { __syncthreads(); }
+__device__ __forceinline__ void barn(int, int) { __syncthreads(); }
+#else
 __device__ __forceinline__ unsigned ldacq(const unsigned* p) { unsigned v; asm volatile("ld.acquire.gpu.global.u32 %0,[%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
 __device__ __forceinline__ void redrel(unsigned* p) { asm volatile("red.release.gpu.global.add.u32 [%0],1;" ::"l"(p) : "memory"); }
 __device__ __forceinline__ void cbar() { asm volatile("bar.sync 1, 512;" ::: "memory"); }
 __device__ __forceinline__ void barn(int id, int n) { asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(n) : "memory"); }
+#endif
 #define mwait(b, p) mkb_mwait(smem_u32(b), p, __LINE__)
 // thread / block index read opaquely: values derived from them are recomputed per phase instead of being hoisted
 // out of the layer loop (and spilled: a local-memory reload after an acquire is an L2 round trip)
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ void pfence() { __threadfence_block(); }
+#else
 __device__ __forceinline__ void pfence() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
+#endif
 __device__ __forceinline__ void spin_ge(const unsigned* c, unsigned target) {
     if (ldacq(c) < target) {
         const unsigned long long t0_ = mkb_now();
@@ -82,7 +94,11 @@ __device__ __forceinline__ void spin_ge(const unsigned* c, unsigned target) {
 }
 __device__ __forceinline__ void hop_copy(const unsigned* ctr, unsigned target, void* dst, const void* src, unsigned bytes, uint64_t* bar) {
     spin_ge(ctr, target);
+#if defined(__HIP_PLATFORM_AMD__)
+    __threadfence();
+#else
     asm volatile("fence.proxy.async.global;" ::: "memory");
+#endif
     pfence();
     mbar_expect_tx(bar, bytes);
     bulk_g2s(dst, src, bytes, bar);
@@ -92,7 +108,11 @@ __device__ __forceinline__ void pf_l2(const void* p, size_t n) {   // n multiple
 #pragma unroll 1
     for (size_t o = 0; o < n; o += 32768) {
         const unsigned sz = (unsigned) (n - o < 32768 ? n - o : 32768);
+#if !defined(__HIP_PLATFORM_AMD__)
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(c + o), "r"(sz) : "memory");
+#else
+        (void) sz;
+#endif
     }
 }
 
@@ -119,15 +139,29 @@ __device__ __forceinline__ void bulk_w2s(void* dst, const void* src, unsigned by
 #ifdef MK_NOEF
     bulk_g2s(dst, src, bytes, bar);
 #else
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) bar;
+    for (uint32_t o = 0; o < bytes; o += 16)
+        *reinterpret_cast<uint4*>(reinterpret_cast<char*>(dst) + o) = *reinterpret_cast<const uint4*>(reinterpret_cast<const char*>(src) + o);
+#else
     uint64_t pol;
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
                  ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)), "l"(pol) : "memory");
 #endif
+#endif
 }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ unsigned ldca32(const void* p) { return *static_cast<const unsigned*>(p); }
+#else
 __device__ __forceinline__ unsigned ldca32(const void* p) { unsigned v; asm volatile("ld.global.ca.u32 %0,[%1];" : "=r"(v) : "l"(p)); return v; }
+#endif
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ unsigned short ldca16(const void* p) { return *static_cast<const unsigned short*>(p); }
+#else
 __device__ __forceinline__ unsigned short ldca16(const void* p) { unsigned short v; asm volatile("ld.global.ca.u16 %0,[%1];" : "=h"(v) : "l"(p)); return v; }
+#endif
 // pair_xfrag with L1-cached loads (L1 invalidated by the acquire): the replicas are written in this kernel (the nc path is only for kernel-constant data)
 __device__ __forceinline__ void pair_xfrag_cg(XFrag& xf, int c, int hb, int g, int t, const uint8_t* x, int nb32, int ncols) {
 #pragma unroll
@@ -148,7 +182,11 @@ __device__ __forceinline__ void pair_xfrag_cg(XFrag& xf, int c, int hb, int g, i
         }
     }
 }
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ float4 ldca128(const void* p) { return *static_cast<const float4*>(p); }
+#else
 __device__ __forceinline__ float4 ldca128(const void* p) { float4 v; asm volatile("ld.global.ca.v4.f32 {%0,%1,%2,%3},[%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p)); return v; }
+#endif
 // ab_one with the row from global (kernel-constant: nc) and x from L1-cached loads (x is written in this kernel)
 __device__ __forceinline__ float ab_one_g(const DecRecArgs& a, int head, bool is_beta, int t, int lane) {
     const float4* xt = reinterpret_cast<const float4*>(a.x + (size_t) t * a.n_embd);
@@ -171,7 +209,7 @@ __device__ __forceinline__ float ab_one_g(const DecRecArgs& a, int head, bool is
         v = fmaf(__uint_as_float(w.z << 16), xb[q].x, v); v = fmaf(__uint_as_float(w.z & 0xffff0000u), xb[q].y, v);
         v = fmaf(__uint_as_float(w.w << 16), xb[q].z, v); v = fmaf(__uint_as_float(w.w & 0xffff0000u), xb[q].w, v);
     }
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffffffffffULL, v, o);
     if (is_beta) return 1.0f / (1.0f + __expf(-v));
     const float u = v + a.dt[head];
     const float sp = u > 20.0f ? u : log1pf(__expf(u));

@@ -55,7 +55,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(const float* __res
     float y = sum / (1.0f + __expf(-sum));
     if ((int) blockIdx.x < qk_heads) {
         float sq = y * y;
-        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffffffffffULL, sq, o);
         if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
         __syncthreads();
         const float ss = part[0] + part[1] + part[2] + part[3];
@@ -85,7 +85,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_seg_kernel(const SegRow* __rest
     float y = sum / (1.0f + __expf(-sum));
     if ((int) blockIdx.x < qk_heads) {
         float sq = y * y;
-        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffffffffffULL, sq, o);
         if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
         __syncthreads();
         const float ss = part[0] + part[1] + part[2] + part[3];
@@ -131,7 +131,7 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
     for (int t = 0; t < MAX_T; ++t) {
         if (t >= T) break;
         float a = acc[t];
-        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffffffffffULL, a, o);
         if (lane != 0) continue;
         if (is_beta) {
             beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
@@ -186,7 +186,7 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_unrolled_kernel(const float* 
     for (int t = 0; t < MAX_T; ++t) {
         if (t >= T) break;
         float a = acc[t];
-        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffffffffffULL, a, o);
         if (lane != 0) continue;
         if (is_beta) {
             beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
@@ -257,17 +257,29 @@ __device__ __forceinline__ uint32_t* ctl_word(CommitCtl* c, int set, int which) 
     return c->w + (size_t) (set * 4 + which) * kCtlWords;
 }
 __device__ __forceinline__ uint32_t ld_acquire(const uint32_t* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#else
     uint32_t v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
+#endif
 }
 __device__ __forceinline__ void st_release(uint32_t* p, uint32_t v) {
+#if defined(__HIP_PLATFORM_AMD__)
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#else
     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
 }
 __device__ __forceinline__ unsigned long long globaltimer() {
+#if defined(__HIP_PLATFORM_AMD__)
+    return clock64();
+#else
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
+#endif
 }
 // Block-wide wait until *p == want, bounded (wait_abort.hpp): a commit that never ran sets the abort word and the
 // wait falls through instead of hanging.
@@ -435,7 +447,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
             const int id = __ldcg(pf.ids + i);
             off |= id >= 0 && id < pf.n_expert && __ldcg(pf.ptab + id) == 0ull;
         }
-        off = __any_sync(0xffffffffu, off);
+        off = __any_sync(0xffffffffffffffffULL, off);
         if (threadIdx.x == 0) s_i = off ? 1 : 0;
     }
     __syncthreads();
@@ -460,7 +472,9 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
             const uint64_t take = min(min(o1 - o, pf.n[r] - ro), (uint64_t) 32768);
             const char* src = (const char*) pf.p[r] + ro;
             if (take >= 16) {
+#if !defined(__HIP_PLATFORM_AMD__)
                 asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) (take & ~15ull)) : "memory");
+#endif
                 last = src + (take & ~15ull) - 16;
             }
             o += take;
@@ -545,7 +559,7 @@ __device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, co
             oc = (red[0][col] + red[1][col] + red[2][col] + red[3][col]) * rsqrtf((float) S);
             sq_part = oc * oc;
         }
-        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffffffffffULL, sq_part, o2);
         if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
         __syncthreads();
         if (rg == 0) {
@@ -699,7 +713,7 @@ __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_voca
     const float m = l[ids[t]];
     float s = 0.0f;
     for (int i = threadIdx.x; i < n_vocab; i += blockDim.x) s += __expf(l[i] - m);
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffffffffffULL, s, o);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -1237,9 +1251,13 @@ void ple_hist_scatter(float* const* slots, const float* work, const SegRow* rows
 
 // a GPU timestamp (ns, %globaltimer) into buf[i] - the verify window's stage profiler
 namespace { __global__ void gpu_stamp_kernel(unsigned long long* buf, int i) {
+#if defined(__HIP_PLATFORM_AMD__)
+    buf[i] = clock64();
+#else
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     buf[i] = t;
+#endif
 } }
 void gpu_stamp(unsigned long long* buf, int i, void* stream) {
     gpu_stamp_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(buf, i);

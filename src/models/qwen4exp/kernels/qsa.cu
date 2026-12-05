@@ -43,6 +43,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 
+#include "basalt/kernels/dm_hip_compat.cuh"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
@@ -185,7 +186,12 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
             const double v = (double) raw[i];
             ss = __dadd_rn(ss, __dmul_rn(v, v));
         }
+#if defined(__HIP_PLATFORM_AMD__)
+        // gfx12 has no fp64 sqrt/div in its device library: the software forms, correctly rounded.
+        const double inv = dm_f64_div(1.0, dm_f64_sqrt(dm_f64_div(ss, (double) idx_dim) + (double) eps));
+#else
         const double inv = __ddiv_rn(1.0, __dsqrt_rn(ss / (double) idx_dim + (double) eps));
+#endif
         float y = (float) (p * inv * (double) w_k_norm[d]);
         // The spare rotates at position 0 - ALWAYS row 0 of the table, whatever `pos_base` is, as the native
         // indexer's spare does.  At angle 0 the sine is exactly 0 in every scaling (sin(0) * mscale), so the
@@ -209,13 +215,21 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
     double m = 0.0;
     for (int j = 0; j < r - 1; ++j) m = __dadd_rn(m, (double) tail[(size_t) j * idx_dim + d]);
     m = __dadd_rn(m, (double) raw[d]);
+#if defined(__HIP_PLATFORM_AMD__)
+    m = dm_f64_div(m, (double) r);
+#else
     m = m / (double) r;
+#endif
     s_mean[d] = m;
     __syncthreads();
 
     double ss = 0.0;
     for (int i = 0; i < idx_dim; ++i) ss = __dadd_rn(ss, __dmul_rn(s_mean[i], s_mean[i]));
+#if defined(__HIP_PLATFORM_AMD__)
+    const double inv = dm_f64_div(1.0, dm_f64_sqrt(dm_f64_div(ss, (double) idx_dim) + (double) eps));
+#else
     const double inv = __ddiv_rn(1.0, __dsqrt_rn(ss / (double) idx_dim + (double) eps));
+#endif
 
     const int b = pos / r;
     pooled[(size_t) b * idx_dim + d] = (float) (m * inv * (double) w_k_norm[d]);
@@ -269,7 +283,7 @@ __global__ void qsa_index_kernel(const float* __restrict__ pooled,
     for (int d = lane; d < idx_dim; d += 32)
         acc = __dadd_rn(acc, __dmul_rn((double) pooled[(size_t) b * idx_dim + d],
                                        (double) q_idx[(size_t) wid * idx_dim + d]));
-    for (int o = 16; o > 0; o >>= 1) acc = __dadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, o));
+    for (int o = 16; o > 0; o >>= 1) acc = __dadd_rn(acc, __shfl_xor_sync(0xffffffffffffffffULL, acc, o));
     if (lane == 0) s_dot[wid] = acc;
     __syncthreads();
 
@@ -427,12 +441,12 @@ __global__ void kv_gather_kernel(const uint16_t* __restrict__ k_pool, const uint
 // ================= 6. qsa_attend =================
 
 __device__ __forceinline__ float warp_max(float v) {
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffffffffffULL, v, o));
     return v;
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffffffffffULL, v, o);
     return v;
 }
 

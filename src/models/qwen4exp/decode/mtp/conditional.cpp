@@ -25,6 +25,14 @@ bool MtpDrafter::prewarm(std::string& err) {
 }
 
 bool MtpDrafter::capture_cond(int T, int steps) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // HIP has no conditional graph nodes (cudaGraphConditionalHandle), so the chained draft graph cannot be
+    // built.  The caller logs this and falls back to one graph per draft step, which is the slower-but-correct
+    // schedule the CUDA path also uses when capture_cond fails.
+    (void) T; (void) steps;
+    cond_off_ = true;
+    return false;
+#else
     cudaGraphExec_t& exec = cond_exec_[tier_][T];
     if (exec && cond_steps_[tier_][T] == steps) return true;
     if (exec) {
@@ -103,6 +111,7 @@ bool MtpDrafter::capture_cond(int T, int steps) {
     }
     cond_steps_[tier_][T] = steps;
     return true;
+#endif
 }
 
 

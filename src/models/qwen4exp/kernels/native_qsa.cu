@@ -36,7 +36,7 @@ namespace {
 __device__ __forceinline__ float warp_sum(float value) {
 #pragma unroll
     for (int offset = 16; offset; offset >>= 1)
-        value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
+        value += __shfl_xor_sync(0xffffffffffffffffULL, value, offset, 32);
     return value;
 }
 template<int BlockSize>

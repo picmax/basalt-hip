@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/log.hpp"
+#include "basalt/kernels/hip_wmma.cuh"
 
 namespace basalt::prefill {
 namespace {
@@ -20,12 +21,12 @@ constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffffffffffULL, v, o);
     return v;
 }
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffffffffffULL, v, o));
     return v;
 }
 __device__ __forceinline__ uint16_t bf(float f) {
@@ -129,6 +130,15 @@ constexpr int UM_BM = 128, UM_BD = 32, UM_BN = HC * UM_BD, UM_BK = 32, UM_ST = 3
 constexpr int UM_SMEM = UM_ST * (UM_BM + UM_BN) * UM_BK * 2;
 static_assert(LR % UM_BK == 0 && N % UM_BD == 0 && UM_KT >= UM_ST - 1, "gr_up_mix tiles");
 
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ void um_cp16(void* smem, const void* gmem, bool valid) {
+    *reinterpret_cast<uint4*>(smem) = valid ? *reinterpret_cast<const uint4*>(gmem) : make_uint4(0, 0, 0, 0);
+}
+__device__ __forceinline__ void um_commit() {}
+__device__ __forceinline__ void um_ldsm4(uint32_t (&r)[4], const void* smem) {
+    basalt::kernels::hip_wmma::ldsm_x4(r[0], r[1], r[2], r[3], smem);
+}
+#else
 __device__ __forceinline__ void um_cp16(void* smem, const void* gmem, bool valid) {
     const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
@@ -140,11 +150,16 @@ __device__ __forceinline__ void um_ldsm4(uint32_t (&r)[4], const void* smem) {
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(sa));
 }
+#endif
 __device__ __forceinline__ void um_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__HIP_PLATFORM_AMD__)
+    basalt::kernels::hip_wmma::mma_m16n8k16_bf16(d, a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 // a tile row (UM_BK bf16) is four 16-byte chunks, the chunk index XORed with the row's bits 1-2 so that the eight rows
 // of an ldmatrix read sit in distinct banks
@@ -181,7 +196,9 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
     for (int i = 0; i < 2; ++i) {
         const int id = tid + i * 256;
         const int64_t t = t0 + (id >> 2);
+#if !defined(__HIP_PLATFORM_AMD__)
         if (t < T) asm volatile("prefetch.global.L2 [%0];\n" ::"l"(R + t * D + (id & 3) * N + d0));
+#endif
     }
     float acc[2][HC][2][4];
 #pragma unroll
@@ -196,7 +213,11 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
     for (int s = 0; s < UM_ST - 1; ++s) load(s, s);
 #pragma unroll 1
     for (int kt = 0; kt < UM_KT; ++kt) {
+#if defined(__HIP_PLATFORM_AMD__)
+        __syncthreads();   // the copies are synchronous: this is the stage's arrival point
+#else
         asm volatile("cp.async.wait_group %0;\n" ::"n"(UM_ST - 2));
+#endif
         __syncthreads();
         if (kt + UM_ST - 1 < UM_KT) load((kt + UM_ST - 1) % UM_ST, kt + UM_ST - 1);
         else um_commit();
@@ -376,8 +397,8 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
         for (int i = 1; i < REG; ++i) if (v[i] > best) { best = v[i]; ex = lane + i * 32; }
 #pragma unroll
         for (int m = 16; m; m >>= 1) {
-            const float ob = __shfl_xor_sync(0xffffffffu, best, m);
-            const int oi = __shfl_xor_sync(0xffffffffu, ex, m);
+            const float ob = __shfl_xor_sync(0xffffffffffffffffULL, best, m);
+            const int oi = __shfl_xor_sync(0xffffffffffffffffULL, ex, m);
             if (ob > best || (ob == best && oi < ex)) { best = ob; ex = oi; }
         }
         if ((ex & 31) == lane) { v[ex / 32] = -INFINITY; selected_sum += best; }
@@ -518,7 +539,7 @@ __global__ void kv_append_kernel(const float* __restrict__ K, const float* __res
         return;
     }
     float a = fabsf(x);
-    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffffffffffULL, a, o));
     __shared__ float wm[2];
     if ((threadIdx.x & 31) == 0) wm[threadIdx.x >> 5] = a;
     __syncthreads();

@@ -15,6 +15,7 @@
 #include <cstring>
 #include <type_traits>
 #include "basalt/log.hpp"
+#include "basalt/kernels/hip_wmma.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -30,10 +31,14 @@ constexpr int QS = HD + 8;        // q row stride in halves (bank-conflict-free 
 
 // m16n8k16 with f16 inputs and FP32 accumulation.
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, const uint32_t* b) {
+#if defined(__HIP_PLATFORM_AMD__)
+    hip_wmma::mma_m16n8k16_f16(c, a[0], a[1], a[2], a[3], b[0], b[1]);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
 }
 
 // Two int8 codes (low byte first) as an exact half2: 1024 + (c + 128) built in the mantissa, minus 1152.
@@ -98,7 +103,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
     float qm = 0.0f;
     for (int i = t; i < G * HD; i += THREADS) qm = fmaxf(qm, fabsf(q[i]));
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
+    for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffffffffffULL, qm, o));
     if (lane == 0) S.qmax[warp] = qm;
     __syncthreads();
     qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
@@ -255,7 +260,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
 #pragma unroll
             for (int j = 0; j < PER; ++j) { x[j] = S.s[r][sub * PER + j]; mx = fmaxf(mx, x[j]); }
 #pragma unroll
-            for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffffffffffULL, mx, o));
             const float m_old = S.mrow[r];
             const float m_new = fmaxf(m_old, mx);
             float sum = 0.0f;
@@ -266,7 +271,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 sum += e;
             }
 #pragma unroll
-            for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffffffffffULL, sum, o);
             __syncwarp();
             if (sub == 0) {
                 const float a = m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new);
@@ -293,7 +298,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
 #pragma unroll
             for (int c = lane; c < CH; c += 32) vmax = fmaxf(vmax, fabsf(S.vs[c][vg]));
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
+            for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffffffffffULL, vmax, o));
             const float vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f;
             vdown_g[gi] = vmax * (1.0f / 16384.0f);
 #pragma unroll
@@ -395,31 +400,60 @@ static_assert(NWARP * 12 * OSTRIDE * 4 <= NWARP * 2 * STAGE_BYTES, "merge rows o
 __device__ __forceinline__ int swz16(int row, int row_bytes, int chunk) {
     return row * row_bytes + ((chunk ^ (row & 7)) << 4);
 }
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) (uintptr_t) p; }
+#else
 __device__ __forceinline__ unsigned smem_addr(const void* p) {
     return (unsigned) __cvta_generic_to_shared(p);
 }
+#endif
 __device__ __forceinline__ void ldsm_x4(uint32_t* r, unsigned a) {
+#if defined(__HIP_PLATFORM_AMD__)
+    hip_wmma::ldsm_x4(r[0], r[1], r[2], r[3], (const void*) (uintptr_t) a);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(a));
+#endif
 }
 __device__ __forceinline__ void ldsm_x2(uint32_t* r, unsigned a) {
+#if defined(__HIP_PLATFORM_AMD__)
+    hip_wmma::ldsm_x2(r[0], r[1], (const void*) (uintptr_t) a);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r[0]), "=r"(r[1]) : "r"(a));
+#endif
 }
 __device__ __forceinline__ void ldsm_x4_t(uint32_t* r, unsigned a) {
+#if defined(__HIP_PLATFORM_AMD__)
+    hip_wmma::ldsm_x4_t(r[0], r[1], r[2], r[3], (const void*) (uintptr_t) a);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(a));
+#endif
 }
 template <int BYTES>
 __device__ __forceinline__ void cp_async_zfill(void* smem, const void* gmem, bool valid) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if constexpr (BYTES == 16) {
+        *reinterpret_cast<uint4*>(smem) = valid ? *reinterpret_cast<const uint4*>(gmem) : make_uint4(0, 0, 0, 0);
+    } else {
+        *reinterpret_cast<uint2*>(smem) = valid ? *reinterpret_cast<const uint2*>(gmem) : make_uint2(0, 0);
+    }
+#else
     const unsigned sa = smem_addr(smem);
     if constexpr (BYTES == 16) {
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
     } else {
         asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 8 : 0));
     }
+#endif
 }
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ void cp_async_commit() {}
+__device__ __forceinline__ void cp_async_wait1() { __syncthreads(); }
+__device__ __forceinline__ void cp_async_wait0() { __syncthreads(); }
+#else
 __device__ __forceinline__ void cp_async_commit() {
     asm volatile("cp.async.commit_group;\n" ::);
 }
@@ -429,10 +463,15 @@ __device__ __forceinline__ void cp_async_wait1() {
 __device__ __forceinline__ void cp_async_wait0() {
     asm volatile("cp.async.wait_group 0;\n" ::);
 }
+#endif
 __device__ __forceinline__ float ex2(float x) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return exp2f(x);
+#else
     float y;
     asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
     return y;
+#endif
 }
 
 // MMA k position {2t, 2t+1 | 2t+8, 2t+9} of a 16-wide step takes dims {4t..4t+3} of a code row (what one
@@ -490,7 +529,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     float qm = 0.0f;
     for (int i = t; i < G * HD; i += THREADS) qm = fmaxf(qm, fabsf(q[i]));
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
+    for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffffffffffULL, qm, o));
     if (lane == 0) S.qmax[warp] = qm;
     __syncthreads();
     qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
@@ -525,7 +564,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int row = 2 * j + (lane >> 4), c = lane & 15;
-            const long long rr = __shfl_sync(0xffffffffu, r, row);
+            const long long rr = __shfl_sync(0xffffffffffffffffULL, r, row);
             const bool ok = rr >= 0;
             const size_t off = ok ? (size_t) rr * HD + c * 16 : 0;
             cp_async_zfill<16>(k_s + swz16(row, KROW, c), p.k_q + off, ok);
@@ -549,7 +588,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         }
 #pragma unroll
         for (int row = 0; row < TILE; ++row) {
-            const long long rr = __shfl_sync(0xffffffffu, r, row);
+            const long long rr = __shfl_sync(0xffffffffffffffffULL, r, row);
             const bool ok = rr >= 0;
             cp_async_zfill<16>(dst + swz16(row, F16_ROW, lane), pool + (ok ? (size_t) rr * HD + lane * 8 : 0), ok);
         }
@@ -666,8 +705,8 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         }
 #pragma unroll
         for (int x = 1; x < 4; x <<= 1) {
-            bm0 = fmaxf(bm0, __shfl_xor_sync(0xffffffffu, bm0, x));
-            bm1 = fmaxf(bm1, __shfl_xor_sync(0xffffffffu, bm1, x));
+            bm0 = fmaxf(bm0, __shfl_xor_sync(0xffffffffffffffffULL, bm0, x));
+            bm1 = fmaxf(bm1, __shfl_xor_sync(0xffffffffffffffffULL, bm1, x));
         }
         const float nm0 = fmaxf(m0, bm0), nm1 = fmaxf(m1, bm1);
         const float al0 = m0 == -INFINITY ? 0.0f : ex2(m0 - nm0), al1 = m1 == -INFINITY ? 0.0f : ex2(m1 - nm1);
@@ -685,7 +724,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         }
         l0 = fmaf(l0, al0, bl0);
         l1 = fmaf(l1, al1, bl1);
-        if (!__all_sync(0xffffffffu, al0 == 1.0f && al1 == 1.0f)) {
+        if (!__all_sync(0xffffffffffffffffULL, al0 == 1.0f && al1 == 1.0f)) {
 #pragma unroll
             for (int b = 0; b < 16; ++b)
 #pragma unroll
@@ -724,7 +763,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
             const __half2 pair = *reinterpret_cast<const __half2*>(vsc + 2 * lane);
             float vmax = fmaxf(fabsf(__low2float(pair)), fabsf(__high2float(pair)));
 #pragma unroll
-            for (int x = 16; x > 0; x >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, x));
+            for (int x = 16; x > 0; x >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffffffffffULL, vmax, x));
             int shift = 0;
             while (shift < 14 && ldexpf(vmax, -shift) > 256.0f) ++shift;
             const float up = ldexpf(1.0f, shift);
@@ -766,8 +805,8 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     }
 #pragma unroll
     for (int x = 1; x < 4; x <<= 1) {
-        l0 += __shfl_xor_sync(0xffffffffu, l0, x);
-        l1 += __shfl_xor_sync(0xffffffffu, l1, x);
+        l0 += __shfl_xor_sync(0xffffffffffffffffULL, l0, x);
+        l1 += __shfl_xor_sync(0xffffffffffffffffULL, l1, x);
     }
     if (lid == 0) {
         S.lw[warp][gid] = l0;

@@ -6,6 +6,9 @@ from pathlib import Path
 
 from . import Arch, gguf_stem, register
 
+# the GGUF metadata prefix this family writes its keys under
+P = "qwen4exp."
+
 LICENSE_TEXT = (Path(__file__).resolve().parent.parent / "qwen-community-license-1.0.txt").read_text(encoding="utf-8")
 
 # float form the engine reads each dense tensor in; other forms are converted and recorded in meta.conversions:
@@ -33,6 +36,13 @@ NATIVE_PLE_KEY = {"Q2_0", "Q8_0"}
 
 
 class Qwen4Exp(Arch):
+
+    def mtp_layers(self, kv):
+        """Qwen4's last block(s) are the nextn drafter: blk.40 of the 41-block file."""
+        n = int(kv[P + "block_count"])
+        k = int(kv.get(P + "nextn_predict_layers", 0))
+        return list(range(n - k, n))
+
     name = "qwen4exp"
     form_table = FORM
     # the PLE table comes from the `gguf` section, never the dense pool

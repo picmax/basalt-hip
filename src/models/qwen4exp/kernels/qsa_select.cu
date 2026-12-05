@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "basalt/log.hpp"
+#include "basalt/kernels/dm_hip_compat.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -49,7 +50,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const fl
         const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
         float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffffffffffULL, d, o);
         score += d > 0.0f ? d : 0.0f;
     }
     if (lane == 0) {
@@ -169,15 +170,27 @@ constexpr int TC_QS = IDX_HEADS * IDX_DIM + 4;   // query row stride in floats
 constexpr int TC_KS = IDX_DIM + 4;               // key row stride
 
 __device__ __forceinline__ uint32_t tf32_hi(float x) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // cvt.rna.tf32.f32: round away from zero to 10 mantissa bits.
+    uint32_t r = __float_as_uint(x);
+    r += 0x1000u;
+    return r & 0xffffe000u;
+#else
     uint32_t r;
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
     return r;
+#endif
 }
 __device__ __forceinline__ void mma_tf32(float* c, const uint32_t* a, const uint32_t* b) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // No TF32 MMA here, and this kernel never runs (tc_device_ok() is false): the warp kernel scores.
+    (void) c; (void) a; (void) b;
+#else
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
 }
 
 __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __restrict__ pooled,
@@ -287,7 +300,7 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
         const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
         float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffffffffffULL, d, o);
         score += d > 0.0f ? d : 0.0f;
     }
     if (lane == 0) {
@@ -308,7 +321,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     int x = v;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        const int y = __shfl_up_sync(0xffffffffffffffffULL, x, o);
         if (lane >= o) x += y;
     }
     if (lane == 31) s_warp[warp] = x;
@@ -318,7 +331,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
         int z = w;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, z, o);
+            const int y = __shfl_up_sync(0xffffffffffffffffULL, z, o);
             if (lane >= o) z += y;
         }
         s_warp[lane] = z - w;               // exclusive per warp
@@ -343,7 +356,7 @@ __device__ __forceinline__ void choose_topk_digit(const int* bins, int64_t width
     int sfx = loc;                            // inclusive sum over lanes >= this one
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_down_sync(0xffffffffu, sfx, o);
+        const int y = __shfl_down_sync(0xffffffffffffffffULL, sfx, o);
         if (lane + o < 32) sfx += y;
     }
     int cum = above + sfx - loc;              // above plus the bins over this lane's
@@ -353,11 +366,11 @@ __device__ __forceinline__ void choose_topk_digit(const int* bins, int64_t width
         if (d < 0 && cum + h[i] >= width) { d = lane * 8 + i; ca = cum; }
         cum += h[i];
     }
-    const unsigned hit = __ballot_sync(0xffffffffu, d >= 0);
+    const unsigned hit = __ballot_sync(0xffffffffffffffffULL, d >= 0);
     if (hit) {
         const int src = 31 - __clz(hit);      // the highest lane with a hit holds the largest digit
-        d = __shfl_sync(0xffffffffu, d, src);
-        ca = __shfl_sync(0xffffffffu, ca, src);
+        d = __shfl_sync(0xffffffffffffffffULL, d, src);
+        ca = __shfl_sync(0xffffffffffffffffULL, ca, src);
     } else {
         d = 0;
         ca = above + sfx - h[0];                  // read on lane 0: every bin over 0
@@ -514,8 +527,8 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        gt += __shfl_xor_sync(0xffffffffu, gt, o);
-        eq += __shfl_xor_sync(0xffffffffu, eq, o);
+        gt += __shfl_xor_sync(0xffffffffffffffffULL, gt, o);
+        eq += __shfl_xor_sync(0xffffffffffffffffULL, eq, o);
     }
     if (lane == 0) { s_gt[warp] = gt; s_eq[warp] = eq; }
     __syncthreads();
@@ -537,11 +550,11 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         const int w = b < nb ? weight(b) : 0;
         const uint32_t k = w ? order_key(sc[b]) : 0u;
         const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
-        if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
+        if (__ballot_sync(0xffffffffffffffffULL, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
         int pe = my_eq;                               // tied cells up to and with this lane
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, pe, o);
+            const int y = __shfl_up_sync(0xffffffffffffffffULL, pe, o);
             if (lane >= o) pe += y;
         }
         const int left = eq_budget - (run_eq + pe - my_eq);
@@ -550,13 +563,13 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         int ps = my_sel;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, ps, o);
+            const int y = __shfl_up_sync(0xffffffffffffffffULL, ps, o);
             if (lane >= o) ps += y;
         }
         int32_t* dst = out + run_sel + ps - my_sel;
         for (int c = 0; c < my_sel; ++c) dst[c] = (int32_t) (b * R + c);
-        run_eq += __shfl_sync(0xffffffffu, pe, 31);
-        run_sel += __shfl_sync(0xffffffffu, ps, 31);
+        run_eq += __shfl_sync(0xffffffffffffffffULL, pe, 31);
+        run_sel += __shfl_sync(0xffffffffffffffffULL, ps, 31);
     }
 }
 
@@ -610,7 +623,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
                 const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
                 float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
 #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+                for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffffffffffULL, d, o);
                 score += d > 0.0f ? d : 0.0f;
             }
             if (lane == 0) {
@@ -626,17 +639,17 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
 // Lane 0 returns the relu-sum over the heads in head order.
 __device__ __forceinline__ float heads_score(float a0, float a1, float a2, float a3, int lane) {
     const bool hi = (lane & 16) != 0, b = (lane & 8) != 0;
-    const float r0 = __shfl_xor_sync(0xffffffffu, hi ? a0 : a2, 16);
-    const float r1 = __shfl_xor_sync(0xffffffffu, hi ? a1 : a3, 16);
+    const float r0 = __shfl_xor_sync(0xffffffffffffffffULL, hi ? a0 : a2, 16);
+    const float r1 = __shfl_xor_sync(0xffffffffffffffffULL, hi ? a1 : a3, 16);
     const float e0 = (hi ? a2 : a0) + r0, e1 = (hi ? a3 : a1) + r1;
-    const float r2 = __shfl_xor_sync(0xffffffffu, b ? e0 : e1, 8);
+    const float r2 = __shfl_xor_sync(0xffffffffffffffffULL, b ? e0 : e1, 8);
     float f = (b ? e1 : e0) + r2;
-    f += __shfl_xor_sync(0xffffffffu, f, 4);
-    f += __shfl_xor_sync(0xffffffffu, f, 2);
-    f += __shfl_xor_sync(0xffffffffu, f, 1);
+    f += __shfl_xor_sync(0xffffffffffffffffULL, f, 4);
+    f += __shfl_xor_sync(0xffffffffffffffffULL, f, 2);
+    f += __shfl_xor_sync(0xffffffffffffffffULL, f, 1);
     const float r = f > 0.0f ? f : 0.0f;
-    const float g1 = __shfl_sync(0xffffffffu, r, 8), g2 = __shfl_sync(0xffffffffu, r, 16),
-                g3 = __shfl_sync(0xffffffffu, r, 24);
+    const float g1 = __shfl_sync(0xffffffffffffffffULL, r, 8), g2 = __shfl_sync(0xffffffffffffffffULL, r, 16),
+                g3 = __shfl_sync(0xffffffffffffffffULL, r, 24);
     return ((r + g1) + g2) + g3;
 }
 
@@ -756,7 +769,7 @@ __device__ __forceinline__ unsigned long long cl_excl_scan64(unsigned long long 
     unsigned long long x = v;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const unsigned long long y = __shfl_up_sync(0xffffffffu, x, o);
+        const unsigned long long y = __shfl_up_sync(0xffffffffffffffffULL, x, o);
         if (lane >= o) x += y;
     }
     if (lane == 31) s_warp[warp] = x;
@@ -766,7 +779,7 @@ __device__ __forceinline__ unsigned long long cl_excl_scan64(unsigned long long 
         unsigned long long z = w;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const unsigned long long y = __shfl_up_sync(0xffffffffu, z, o);
+            const unsigned long long y = __shfl_up_sync(0xffffffffffffffffULL, z, o);
             if (lane >= o) z += y;
         }
         s_warp[lane] = z - w;
@@ -883,7 +896,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
                 const uint32_t k = keys[i];
                 if ((k & hmask) == prefix) bin = (int) ((k >> shift) & 255);
             }
-            const unsigned same = __match_any_sync(0xffffffffu, bin);
+            const unsigned same = __match_any_sync(0xffffffffffffffffULL, bin);
             if (bin >= 0 && lane == __ffs(same) - 1) atomicAdd(&hl[bin], __popc(same));
         }
         __syncthreads();
@@ -913,7 +926,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
                 tj += wtail - R;
             int stotal = tj;
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) stotal += __shfl_xor_sync(0xffffffffu, stotal, o);
+            for (int o = 16; o > 0; o >>= 1) stotal += __shfl_xor_sync(0xffffffffffffffffULL, stotal, o);
             if (lane < CL_N)
                 st_async1(cl_map32(smem_u32(&stot[pass][rank]), (unsigned) lane), stotal,
                           cl_map32(smem_u32(&mbar[3 * pass + 1]), (unsigned) lane));
@@ -924,29 +937,29 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
             int incl = sv;
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-                const int y = __shfl_up_sync(0xffffffffu, incl, o);
+                const int y = __shfl_up_sync(0xffffffffffffffffULL, incl, o);
                 if (lane >= o) incl += y;
             }
             const int excl = incl - sv;
-            const unsigned hit = __ballot_sync(0xffffffffu, lane < CL_N && excl < need && incl >= need);
+            const unsigned hit = __ballot_sync(0xffffffffffffffffULL, lane < CL_N && excl < need && incl >= need);
             // no hit cannot happen (the cells total n_kv > width); the reference would then take digit 0
             const int who = hit ? __ffs(hit) - 1 : CL_N - 1;
             const int owner = CL_N - 1 - who;
-            const int excl_s = __shfl_sync(0xffffffffu, excl, who);
+            const int excl_s = __shfl_sync(0xffffffffffffffffULL, excl, who);
             if ((int) rank == owner) {
                 // within the slice: bin j of the slice, from the top
                 const int needc = need - excl_s;
                 int x = tj;
 #pragma unroll
                 for (int o = 1; o < 32; o <<= 1) {
-                    const int y = __shfl_down_sync(0xffffffffu, x, o);
+                    const int y = __shfl_down_sync(0xffffffffffffffffULL, x, o);
                     if (lane + o < 32) x += y;
                 }
                 const int ex = x - tj;
-                const unsigned h2 = __ballot_sync(0xffffffffu, ex < needc && x >= needc);
+                const unsigned h2 = __ballot_sync(0xffffffffffffffffULL, ex < needc && x >= needc);
                 const int w2 = h2 ? __ffs(h2) - 1 : 0;
                 const int dig = 32 * owner + w2;
-                const int add = excl_s + __shfl_sync(0xffffffffu, ex, w2);
+                const int add = excl_s + __shfl_sync(0xffffffffffffffffULL, ex, w2);
                 if (lane < CL_N)
                     st_async2(cl_map32(smem_u32(&sdig[pass][0]), (unsigned) lane),
                               (unsigned long long) (uint32_t) dig | ((unsigned long long) (uint32_t) add << 32),
@@ -1065,6 +1078,9 @@ namespace {
 // This card runs block_scores_tc_kernel: TF32 MMA needs a recent card (an older one keeps the warp kernel), and the
 // kernel's shared memory is opted in per device (a layer split runs it on several).
 bool tc_device_ok() {
+#if defined(__HIP_PLATFORM_AMD__)
+    return false;   // TF32 MMA does not exist on this target: the warp kernel scores every block
+#else
     static int cc_major[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
@@ -1088,6 +1104,7 @@ bool tc_device_ok() {
         attr[dev].store(true, std::memory_order_release);
     }
     return true;
+#endif
 }
 }  // namespace
 
@@ -1123,6 +1140,10 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
 namespace {
 bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                          const QsaShapes& s, int32_t* ids, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__)
+    (void) scores; (void) steps; (void) nq; (void) max_blocks; (void) cap; (void) s; (void) ids; (void) stream;
+    return false;   // no thread-block clusters on RDNA 4: the one-CTA top-k serves every call
+#else
     if (nq <= 0) return true;
     if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s) || nq > 65535 || max_blocks <= 0) return false;
     const int64_t per_cta = (max_blocks + CL_N - 1) / CL_N;
@@ -1188,6 +1209,7 @@ bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, 
     const cudaError_t e = cudaLaunchKernelEx(&cfg, kern, scores, steps, max_blocks, cap, ids);
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk cluster: %s", cudaGetErrorString(e)); std::exit(1); }
     return true;
+#endif  // __HIP_PLATFORM_AMD__
 }
 }  // namespace
 
@@ -1272,16 +1294,16 @@ __device__ __forceinline__ void tp_keys_stage(int64_t cta, const float* __restri
     for (int j = 0; j < 4; ++j) {
         const float h = __uint_as_float(tf32_hi(x[j]));
         const float l = __uint_as_float(tf32_hi(x[j] - h));
-        sh = __dadd_ru(sh, __dmul_ru((double) h, (double) h));
-        sl = __dadd_ru(sl, __dmul_ru((double) l, (double) l));
+        sh = dm_add_ru(sh, dm_mul_ru((double) h, (double) h));
+        sl = dm_add_ru(sl, dm_mul_ru((double) l, (double) l));
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        sh = __dadd_ru(sh, __shfl_xor_sync(0xffffffffu, sh, o));
-        sl = __dadd_ru(sl, __shfl_xor_sync(0xffffffffu, sl, o));
+        sh = dm_add_ru(sh, __shfl_xor_sync(0xffffffffffffffffULL, sh, o));
+        sl = dm_add_ru(sl, __shfl_xor_sync(0xffffffffffffffffULL, sl, o));
     }
     if (lane == 0) {
-        float kh = __double2float_ru(__dsqrt_ru(sh)), kl = __double2float_ru(__dsqrt_ru(sl));
+        float kh = __double2float_ru(dm_sqrt_ru(sh)), kl = __double2float_ru(dm_sqrt_ru(sl));
         if (!(kh <= FLT_MAX)) kh = tp_inf();
         if (!(kl <= FLT_MAX)) kl = tp_inf();
         kn[b] = make_float2(kh, kl);
@@ -1395,7 +1417,7 @@ __device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* _
             const bool tail = hit && !unit && blk[i] == n_bid;
             const int d = (int) ((k >> shift) & 255u);
             const int g = hit && !tail ? d : 256;
-            const unsigned grp = __match_any_sync(0xffffffffu, g);   // one add per digit and warp
+            const unsigned grp = __match_any_sync(0xffffffffffffffffULL, g);   // one add per digit and warp
             if (g < 256 && lane == __ffs(grp) - 1) atomicAdd(&hist[d], (unit ? 1 : R) * __popc(grp));
             if (tail) atomicAdd(&hist[d], w_tail);
         }
@@ -1407,7 +1429,7 @@ __device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* _
             int suf = local;                          // cells in this lane's digits and every higher one
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-                const int y = __shfl_down_sync(0xffffffffu, suf, o);
+                const int y = __shfl_down_sync(0xffffffffffffffffULL, suf, o);
                 if (lane + o < 32) suf += y;
             }
             int cum = above + suf - local, best = -1, best_cum = 0;
@@ -1417,10 +1439,10 @@ __device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* _
                 if (best < 0 && dd >= 1 && cum + v[j] >= width) { best = dd; best_cum = cum; }
                 cum += v[j];
             }
-            const unsigned m = __ballot_sync(0xffffffffu, best >= 0);
+            const unsigned m = __ballot_sync(0xffffffffffffffffULL, best >= 0);
             const int top = m ? 31 - __clz((int) m) : 0;
-            const int dsel = __shfl_sync(0xffffffffu, best, top), csel = __shfl_sync(0xffffffffu, best_cum, top);
-            const int all = __shfl_sync(0xffffffffu, suf, 0), h0 = __shfl_sync(0xffffffffu, v[0], 0);
+            const int dsel = __shfl_sync(0xffffffffffffffffULL, best, top), csel = __shfl_sync(0xffffffffffffffffULL, best_cum, top);
+            const int all = __shfl_sync(0xffffffffffffffffULL, suf, 0), h0 = __shfl_sync(0xffffffffffffffffULL, v[0], 0);
             if (lane == 0) {
                 s_misc[0] = m ? dsel : 0;
                 s_misc[1] = m ? csel : above + all - h0;   // digit 0: every cell of digits 1..255 is above it
@@ -1466,11 +1488,11 @@ __device__ __forceinline__ void tp_band_stage(int64_t qi, const float* __restric
         const float x = q_idx[qi * IDX_HEADS * IDX_DIM + t];
         const float hx = __uint_as_float(tf32_hi(x));
         const float lx = __uint_as_float(tf32_hi(x - hx));
-        double sh = __dmul_ru((double) hx, (double) hx), sl = __dmul_ru((double) lx, (double) lx);
+        double sh = dm_mul_ru((double) hx, (double) hx), sl = dm_mul_ru((double) lx, (double) lx);
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
-            sh = __dadd_ru(sh, __shfl_xor_sync(0xffffffffu, sh, o));
-            sl = __dadd_ru(sl, __shfl_xor_sync(0xffffffffu, sl, o));
+            sh = dm_add_ru(sh, __shfl_xor_sync(0xffffffffffffffffULL, sh, o));
+            sl = dm_add_ru(sl, __shfl_xor_sync(0xffffffffffffffffULL, sl, o));
         }
         if (lane == 0) { s_hn[warp][0] = sh; s_hn[warp][1] = sl; }
         if (t == 0) { s_n = 0; s_bad = 0; }
@@ -1480,9 +1502,9 @@ __device__ __forceinline__ void tp_band_stage(int64_t qi, const float* __restric
             double a = 0.0, c = 0.0;
             for (int hh = 0; hh < IDX_HEADS; ++hh) {
                 double eh = 0.0, el = 0.0;
-                for (int w = 0; w < 4; ++w) { eh = __dadd_ru(eh, s_hn[4 * hh + w][0]); el = __dadd_ru(el, s_hn[4 * hh + w][1]); }
-                a = __dadd_ru(a, __dsqrt_ru(eh));
-                c = __dadd_ru(c, __dsqrt_ru(el));
+                for (int w = 0; w < 4; ++w) { eh = dm_add_ru(eh, s_hn[4 * hh + w][0]); el = dm_add_ru(el, s_hn[4 * hh + w][1]); }
+                a = dm_add_ru(a, dm_sqrt_ru(eh));
+                c = dm_add_ru(c, dm_sqrt_ru(el));
             }
             double P = 0.0, Q = 0.0;
             tp::coefficients(a, c, P, Q);             // RN in double: far inside kSlack
@@ -1543,10 +1565,10 @@ __device__ __forceinline__ void tp_band_stage(int64_t qi, const float* __restric
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        wf += __shfl_xor_sync(0xffffffffu, wf, o);
-        emax = fmaxf(emax, __shfl_xor_sync(0xffffffffu, emax, o));
+        wf += __shfl_xor_sync(0xffffffffffffffffULL, wf, o);
+        emax = fmaxf(emax, __shfl_xor_sync(0xffffffffffffffffULL, emax, o));
     }
-    bad = __any_sync(0xffffffffu, bad);
+    bad = __any_sync(0xffffffffffffffffULL, bad);
     if (lane == 0) { s_wf[warp] = wf; s_e[warp] = emax; if (bad) s_bad = 1; }
     __syncthreads();
     if (t == 0) {

@@ -35,7 +35,7 @@ constexpr int D = 128, R = 4, ROT = 64, THREADS = 256;
 __device__ float warp_sum(float x) {
 #pragma unroll
     for (int offset = 16; offset; offset >>= 1)
-        x += __shfl_xor_sync(0xffffffffu, x, offset);
+        x += __shfl_xor_sync(0xffffffffffffffffULL, x, offset);
     return x;
 }
 // TAB: the angles from the session's float64 table.  The host launches <false> whenever

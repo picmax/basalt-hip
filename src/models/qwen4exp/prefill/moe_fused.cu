@@ -77,16 +77,16 @@ __global__ void quant_act_kernel(const float* __restrict__ x, int64_t nblk, uint
     float a0 = fabsf(v0), a1 = fabsf(v1);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, o));
-        a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, o));
+        a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffffffffffULL, a0, o));
+        a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffffffffffULL, a1, o));
     }
     const int q0 = a0 > 0.0f ? __float2int_rn(v0 * (127.0f / a0)) : 0;
     const int q1 = a1 > 0.0f ? __float2int_rn(v1 * (127.0f / a1)) : 0;
     int s0 = q0, s1 = q1;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        s0 += __shfl_xor_sync(0xffffffffu, s0, o);
-        s1 += __shfl_xor_sync(0xffffffffu, s1, o);
+        s0 += __shfl_xor_sync(0xffffffffffffffffULL, s0, o);
+        s1 += __shfl_xor_sync(0xffffffffffffffffULL, s1, o);
     }
     uint8_t* out = xa + w * AB;
     out[perm32(lane)] = (uint8_t) (int8_t) q0;
@@ -115,7 +115,7 @@ __device__ int block_excl_sum(int v, int* total, int* sh) {
     int x = v;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        const int y = __shfl_up_sync(0xffffffffffffffffULL, x, o);
         if (lane >= o) x += y;
     }
     if (lane == 31) sh[w] = x;
@@ -124,7 +124,7 @@ __device__ int block_excl_sum(int v, int* total, int* sh) {
         int s = lane < nw ? sh[lane] : 0;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, s, o);
+            const int y = __shfl_up_sync(0xffffffffffffffffULL, s, o);
             if (lane >= o) s += y;
         }
         sh[lane] = s;
@@ -315,13 +315,13 @@ expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, c
                         am = fmaxf(am, fabsf(h[i]));
                     }
 #pragma unroll
-                    for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                    for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffffffffffULL, am, o));
                     const float inv = am > 0.0f ? 127.0f / am : 0.0f;
                     int qv[4], sum = 0;
 #pragma unroll
                     for (int i = 0; i < 4; ++i) { qv[i] = __float2int_rn(h[i] * inv); sum += qv[i]; }
 #pragma unroll
-                    for (int o = 4; o < 32; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                    for (int o = 4; o < 32; o <<= 1) sum += __shfl_xor_sync(0xffffffffffffffffULL, sum, o);
                     const int r = nb0 + 8 * n + 2 * tig + c;
                     if (r < nrows) {
                         uint8_t* o = out + (size_t) (row0 + r) * (10 * AB) + (blk >> 1) * AB;

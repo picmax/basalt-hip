@@ -12,10 +12,20 @@ namespace {
 
 constexpr int kDmThreads = 256;
 
+#if defined(__HIP_PLATFORM_AMD__)
+#define DM_PREFETCH_L2(ptr) ((void) 0)
+#else
+#define DM_PREFETCH_L2(ptr) asm volatile("prefetch.global.L2 [%0];" ::"l"(ptr))
+#endif
+
 __device__ __forceinline__ unsigned long long dm_clock() {
+#if defined(__HIP_PLATFORM_AMD__)
+    return clock64();
+#else
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
+#endif
 }
 
 // DM_WAIT_STATS: one layer's times (S[0] doorbell, S[1] CUDA0's work done, S[2] the peer landed, S[3] every
@@ -120,10 +130,10 @@ __device__ __forceinline__ void dm_group_keys(const int32_t* s_key, int n, int t
         int fi = f[0] + f[1] + f[2] + f[3], ci = c[0] + c[1] + c[2] + c[3];
 #pragma unroll
         for (int d = 1; d < 32; d <<= 1) {
-            const int fu = __shfl_up_sync(0xffffffffu, fi, d), cu = __shfl_up_sync(0xffffffffu, ci, d);
+            const int fu = __shfl_up_sync(0xffffffffffffffffULL, fi, d), cu = __shfl_up_sync(0xffffffffffffffffULL, ci, d);
             if (tid >= d) { fi += fu; ci += cu; }
         }
-        const int ng = __shfl_sync(0xffffffffu, fi, 31), ne = __shfl_sync(0xffffffffu, ci, 31);
+        const int ng = __shfl_sync(0xffffffffffffffffULL, fi, 31), ne = __shfl_sync(0xffffffffffffffffULL, ci, 31);
         int gi = fi - (f[0] + f[1] + f[2] + f[3]), es = ci - (c[0] + c[1] + c[2] + c[3]);
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
@@ -334,9 +344,13 @@ __device__ void dm_glue_ring(const DmRouteArgs& a, const void* xq, int tid) {
 }
 
 __device__ __forceinline__ unsigned dm_ld_acquire(const unsigned* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#else
     unsigned v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
+#endif
 }
 
 // the layer's landed word, read at the kernel's start (`have`) and spun on only while it is short of `need`
@@ -434,8 +448,8 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
             return;
         }
         if (tid < 32 && tid * 32 < a.n_expert) {   // the layer's residency rows into L2
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ring.res0 + tid * 32));
-            if (a.ring.res1 != nullptr) asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ring.res1 + tid * 32));
+            DM_PREFETCH_L2(a.ring.res0 + tid * 32);
+            if (a.ring.res1 != nullptr) DM_PREFETCH_L2(a.ring.res1 + tid * 32);
         }
         pdl_wait();
         dm_glue_ring(a.ring, a.xq, tid);
@@ -447,7 +461,7 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
     if (tid == 0) s_dup = 0;
     const uint32_t* s_grid = gu2::stage_grid<TG>(s_grid_buf, tid);
     if (tid == 0 && (int) blockIdx.x * 16 < a.n_expert)   // the layer's table into L2
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ptab + blockIdx.x * 16));
+        DM_PREFETCH_L2(a.ptab + blockIdx.x * 16);
     const int tok = tid / a.k, warp = tid >> 5, lane = tid & 31;
     __syncthreads();   // the masks are zero before any entry marks one
     pdl_wait();
@@ -473,10 +487,10 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
     if (warp < 4) {   // entries are at most kDmCap
 #pragma unroll
         for (int d = 1; d < 32; d <<= 1) {
-            const int v = __shfl_up_sync(0xffffffffu, cinc, d);
+            const int v = __shfl_up_sync(0xffffffffffffffffULL, cinc, d);
             if (lane >= d) cinc += v;
         }
-        fb = __ballot_sync(0xffffffffu, is_first);
+        fb = __ballot_sync(0xffffffffffffffffULL, is_first);
         if (lane == 31) s_wtot[warp] = make_int2(__popc(fb), cinc);
     }
     __syncthreads();
@@ -658,8 +672,8 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
             return;
         }
         if (tid < 32 && tid * 32 < a.n_expert) {   // the layer's residency rows into L2
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ring.res0 + tid * 32));
-            if (a.ring.res1 != nullptr) asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ring.res1 + tid * 32));
+            DM_PREFETCH_L2(a.ring.res0 + tid * 32);
+            if (a.ring.res1 != nullptr) DM_PREFETCH_L2(a.ring.res1 + tid * 32);
         }
         pdl_wait();
         dm_glue_ring(a.ring, a.xq, tid);
@@ -671,7 +685,7 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
     for (int i = tid; i < a.n_expert; i += 256) s_tab[i] = 0u;
     if (tid == 0) s_dup = 0;
     if (tid == 0 && wb * 16 < a.n_expert)   // the layer's table into L2
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ptab + wb * 16));
+        DM_PREFETCH_L2(a.ptab + wb * 16);
     const int tok = tid / a.k, warp = tid >> 5, lane = tid & 31;
     if (counted) {   // xq and the ids are out once both counts are in
         if (tid == 0) {
@@ -704,10 +718,10 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
     if (warp < 4) {
 #pragma unroll
         for (int d = 1; d < 32; d <<= 1) {
-            const int v = __shfl_up_sync(0xffffffffu, cinc, d);
+            const int v = __shfl_up_sync(0xffffffffffffffffULL, cinc, d);
             if (lane >= d) cinc += v;
         }
-        fb = __ballot_sync(0xffffffffu, is_first);
+        fb = __ballot_sync(0xffffffffffffffffULL, is_first);
         if (lane == 31) s_wtot[warp] = make_int2(__popc(fb), cinc);
     }
     __syncthreads();
@@ -927,9 +941,13 @@ struct DmWatch {
 };
 
 __device__ __forceinline__ unsigned long long dm_now() {
+#if defined(__HIP_PLATFORM_AMD__)
+    return clock64();
+#else
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
+#endif
 }
 
 // The first block to give up raises the abort word and writes the record: reason (1 a wait past kDmWaitLimitNs,
@@ -1121,7 +1139,7 @@ __device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar
         bool ok = true;
         unsigned int v, spins = 0;
         while (true) {
-            asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(v) : "l"(bar) : "memory");
+            v = dm_ld_acquire(bar);
             if (v >= target) break;
             spin_pause();
             if ((++spins & 255u) != 0u) continue;
@@ -1240,8 +1258,8 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_
                     if (v[i] > best) { best = v[i]; ex = lane + i * 32; }
 #pragma unroll
                 for (int m = 16; m; m >>= 1) {
-                    const float ob = __shfl_xor_sync(0xffffffffu, best, m);
-                    const int oe = __shfl_xor_sync(0xffffffffu, ex, m);
+                    const float ob = __shfl_xor_sync(0xffffffffffffffffULL, best, m);
+                    const int oe = __shfl_xor_sync(0xffffffffffffffffULL, ex, m);
                     if (ob > best || (ob == best && oe < ex)) { best = ob; ex = oe; }
                 }
 #pragma unroll
@@ -1264,7 +1282,7 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_
             for (int c = 0; c < n; c += 32) {
                 const int i = c + lane;
                 const unsigned long long p = i < n ? sm.gptr[i] : 0ull;
-                const unsigned int bal = __ballot_sync(0xffffffffu, p != 0ull);
+                const unsigned int bal = __ballot_sync(0xffffffffffffffffULL, p != 0ull);
                 if (p != 0ull) list[base + __popc(bal & ((1u << lane) - 1u))] = p;
                 base += __popc(bal);
             }
@@ -1400,9 +1418,9 @@ constexpr int kTmaStages = 3;
 constexpr int kTmaStage = 11776;          // bytes: the largest item (32 IQ4_NL down rows, 8 IQ4_XS gate/up rows)
 // The TMA bulk-copy pipeline (mbarrier + cp.async.bulk + the cluster fence) needs sm_90: a build for an
 // older peer card compiles none of it, and the host side must not choose kind 1 there (the plain kernel
-// path below covers the same formats).
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+// path below covers the same formats).  HIP has no TMA and takes the same plain path.
 constexpr int kTmaGuRows = 8, kTmaDownRows = 32;
+#if !defined(__HIP_PLATFORM_AMD__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900)
 
 struct DmTmaShared {
     alignas(128) uint8_t stage[kTmaStages][kTmaStage];
@@ -1657,7 +1675,10 @@ __global__ void __launch_bounds__(256) dm_gu_kernel(const DmPlan* __restrict__ p
     }
 }
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // the TMA kernel exists on this build
+#if defined(__HIP_PLATFORM_AMD__)   // no TMA kernel in this build: the plain path carries every format
+template<int TG, int TD>
+int dm_vram_tma_blocks() { return 0; }
+#elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // the TMA kernel exists on this build
 template<int TG, int TD>
 int dm_vram_tma_blocks() {
     static int known[64] = {};

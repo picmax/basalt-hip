@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/log.hpp"
+#include "basalt/kernels/dm_hip_compat.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -275,8 +276,12 @@ __global__ void __launch_bounds__(WPB * WARP) q5k_head_top1_kernel(const Q5KBloc
             const int row = r0 + k * st;
             if (row >= n_out) break;
             const char* base = reinterpret_cast<const char*>(w + (size_t) row * 10);
+#if defined(__HIP_PLATFORM_AMD__)
+            (void) base;   // no prefetch.hint on this backend: the rows below are read once anyway
+#else
             if (lane0 < 14) asm volatile("prefetch.global.L2 [%0];" ::"l"(base + 128 * lane0));
             else if (lane0 == 14) asm volatile("prefetch.global.L2 [%0];" ::"l"(base + 1759));
+#endif
         }
     }
     pdl_wait();
@@ -321,9 +326,9 @@ __global__ void __launch_bounds__(WPB * WARP) q5k_head_top1_kernel(const Q5KBloc
     }
     for (int off = 16; off > 0; off >>= 1) {
         Top o;
-        o.m = __shfl_xor_sync(0xffffffffu, g.m, off);
-        o.idx = __shfl_xor_sync(0xffffffffu, g.idx, off);
-        o.s = __shfl_xor_sync(0xffffffffu, g.s, off);
+        o.m = __shfl_xor_sync(0xffffffffffffffffULL, g.m, off);
+        o.idx = __shfl_xor_sync(0xffffffffffffffffULL, g.idx, off);
+        o.s = __shfl_xor_sync(0xffffffffffffffffULL, g.s, off);
         g.merge(o);
     }
     if (lane == 0) wt[warp] = g;

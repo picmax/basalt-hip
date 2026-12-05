@@ -25,13 +25,21 @@ constexpr int HD = 256, ID = 128, R = 4, ROT = 64, THREADS = 256;
 
 __device__ __forceinline__ float warp_sum(float value) {
 #pragma unroll
-    for (int offset = 16; offset; offset >>= 1) value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
+    for (int offset = 16; offset; offset >>= 1) value += __shfl_xor_sync(0xffffffffffffffffULL, value, offset, 32);
     return value;
 }
 // IEEE single-precision operations without flush-to-zero, as a file built without fast math emits them
+#if defined(__HIP_PLATFORM_AMD__)
+// Same IEEE results without the PTX: abs and max are exact on any backend, and this build runs without
+// fast math, so `/` is the correctly-rounded division div.rn.f32 names.
+__device__ __forceinline__ float abs_ieee(float x) { return fabsf(x); }
+__device__ __forceinline__ float max_ieee(float a, float b) { return fmaxf(a, b); }
+__device__ __forceinline__ float div_ieee(float a, float b) { return a / b; }
+#else
 __device__ __forceinline__ float abs_ieee(float x) { float y; asm("abs.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 __device__ __forceinline__ float max_ieee(float a, float b) { float y; asm("max.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
 __device__ __forceinline__ float div_ieee(float a, float b) { float y; asm("div.rn.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
+#endif
 
 // native_qsa.cu's norm<256> for one row of n_cols <= 256 (thread d holds column d, x = 0 past n_cols): the scale
 __device__ __forceinline__ float norm_scale256(float x, int d, int n_cols, float epsilon, float* sums) {
@@ -82,7 +90,7 @@ __device__ __forceinline__ void append_q8_row(float x, int d, long long pos, int
                                               uint16_t* host_scales, float* wmax) {
     const int groups = HD / KV_Q8_GROUP, g = d / KV_Q8_GROUP, t = d % KV_Q8_GROUP;
     float a = abs_ieee(x);
-    for (int o = 16; o > 0; o >>= 1) a = max_ieee(a, __shfl_xor_sync(0xffffffffu, a, o));
+    for (int o = 16; o > 0; o >>= 1) a = max_ieee(a, __shfl_xor_sync(0xffffffffffffffffULL, a, o));
     if ((d & 31) == 0) wmax[d >> 5] = a;
     __syncthreads();
     const float amax = max_ieee(wmax[2 * g], wmax[2 * g + 1]);
@@ -171,7 +179,7 @@ __device__ __forceinline__ void fwht_row(float (&value)[N], float* scratch, int 
     for (int bit = 1; bit < 32; bit <<= 1) {
 #pragma unroll
         for (int i = 0; i < N; ++i) {
-            const float peer = __shfl_xor_sync(0xffffffffu, value[i], bit);
+            const float peer = __shfl_xor_sync(0xffffffffffffffffULL, value[i], bit);
             value[i] = (d & bit) ? __fsub_rn(peer, value[i]) : __fadd_rn(value[i], peer);
         }
     }
@@ -198,15 +206,15 @@ __device__ __forceinline__ void append_q4_row(float x, int d, long long pos, int
     float amax = abs_ieee(x), mval = x;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        const float a = __shfl_xor_sync(0xffffffffu, amax, o);
-        const float v = __shfl_xor_sync(0xffffffffu, mval, o);
+        const float a = __shfl_xor_sync(0xffffffffffffffffULL, amax, o);
+        const float v = __shfl_xor_sync(0xffffffffffffffffULL, mval, o);
         if (a > amax || (a == amax && v > mval)) { amax = a; mval = v; }
     }
     const float scale = div_ieee(mval, -8.0f);
     const float inv = scale != 0.0f ? div_ieee(1.0f, scale) : 0.0f;
     int q = __float2int_rz(__fmaf_rn(x, inv, 8.5f));
     q = q < 0 ? 0 : (q > 15 ? 15 : q);
-    const int qhi = __shfl_down_sync(0xffffffffu, q, 16);
+    const int qhi = __shfl_down_sync(0xffffffffffffffffULL, q, 16);
     const uint8_t byte = (uint8_t) (q | (qhi << 4));
     const uint16_t sbits = f16_from_f32(scale);
     constexpr int blocks = HD / QK4_0;

@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <mutex>
 #include "basalt/log.hpp"
+#include "basalt/kernels/dm_hip_compat.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -57,9 +58,13 @@ constexpr unsigned kLinkFail = 0x80000000u;
 constexpr unsigned long long kPubWaitNs = 2000000ull;     // a share waits this long for CUDA0's thresholds
 constexpr unsigned long long kLinkWaitNs = 200000000ull;  // either card waits this long for the other's input or list
 __device__ __forceinline__ unsigned long long dm_now_ns() {
+#if defined(__HIP_PLATFORM_AMD__)
+    return clock64();
+#else
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
+#endif
 }
 
 // q80p_vhead_list's host block: the columns' counts, then per column n_out (row, logit bits) pairs
@@ -428,7 +433,7 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
 #pragma unroll
         for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
 #pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffffffffffULL, v[i]);
         unsigned run = 0, row_v = 0;
         int rw = -1;
 #pragma unroll
@@ -442,10 +447,10 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
             unsigned suf = row_v;   // this bin's count and those of the bins above it in the row
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-                const unsigned u = __shfl_down_sync(0xffffffffu, suf, o);
+                const unsigned u = __shfl_down_sync(0xffffffffffffffffULL, suf, o);
                 if (lane + o < 32) suf += u;
             }
-            const unsigned m = __ballot_sync(0xffffffffu, run + suf >= want);
+            const unsigned m = __ballot_sync(0xffffffffffffffffULL, run + suf >= want);
             bin = rw * 32 + 31 - __clz((int) m);
         }
         if (lane == 0)   // fewer than K maxima, the lowest bin, or a column without finite scales: every row
@@ -617,7 +622,7 @@ __global__ void __launch_bounds__(256) q80p_merge_kernel(float* __restrict__ y, 
     const uint2* pairs = reinterpret_cast<const uint2*>(list + kListHead) + (size_t) j * list_rows;
     const unsigned n0 = lane == 0 ? __ldcv(list + j) : 0u;
     const uint2 e0 = lane < list_rows ? __ldcv(pairs + lane) : make_uint2(0u, 0u);
-    const unsigned n = __shfl_sync(0xffffffffu, n0, 0);
+    const unsigned n = __shfl_sync(0xffffffffffffffffULL, n0, 0);
     if ((unsigned) lane < n) y[(size_t) j * n_out + first + (int) e0.x] = __uint_as_float(e0.y);
     for (unsigned i = 32 + lane; i < n; i += 32) {
         const uint2 e = __ldcv(pairs + i);

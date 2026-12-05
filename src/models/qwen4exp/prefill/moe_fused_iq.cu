@@ -119,8 +119,8 @@ __global__ void quant_act_nat_kernel(const float* __restrict__ x, int64_t nblk, 
     float a0 = fabsf(v0), a1 = fabsf(v1);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, o));
-        a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, o));
+        a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffffffffffULL, a0, o));
+        a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffffffffffULL, a1, o));
     }
     uint8_t* out = xa + w * AB;
     out[lane] = (uint8_t) (int8_t) (a0 > 0.0f ? __float2int_rn(v0 * (127.0f / a0)) : 0);
@@ -546,7 +546,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
                         am = fmaxf(am, fabsf(h[i]));
                     }
 #pragma unroll
-                    for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                    for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffffffffffULL, am, o));
                     const float inv = am > 0.0f ? 127.0f / am : 0.0f;
                     const int r = nb0 + 8 * n + 2 * tig + c;
                     if (r < nrows) {
@@ -813,7 +813,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                         am = fmaxf(am, fabsf(h));
                     }
 #pragma unroll
-                    for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                    for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffffffffffULL, am, o));
                     acc[0][n][2 + cc] = am;
                     if (g == 0) sam[warp * V2_NR + 8 * n + 2 * t + cc] = am;
                 }

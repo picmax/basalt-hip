@@ -46,7 +46,7 @@ __global__ void fwht256_kernel(const float* __restrict__ src, float* __restrict_
 #pragma unroll
         for (int j = 0; j < el_w; ++j) {
             const float val = reg[j];
-            const float val2 = __shfl_xor_sync(0xffffffffu, val, h, warp_size);
+            const float val2 = __shfl_xor_sync(0xffffffffffffffffULL, val, h, warp_size);
             reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
         }
     }
@@ -77,15 +77,15 @@ __device__ __forceinline__ uint16_t q4_group(float x, int lane, uint8_t& byte) {
     float amax = fabsf(x), mval = x;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        const float a = __shfl_xor_sync(0xffffffffu, amax, o);
-        const float v = __shfl_xor_sync(0xffffffffu, mval, o);
+        const float a = __shfl_xor_sync(0xffffffffffffffffULL, amax, o);
+        const float v = __shfl_xor_sync(0xffffffffffffffffULL, mval, o);
         if (a > amax || (a == amax && v > mval)) { amax = a; mval = v; }
     }
     const float d = mval / -8.0f;
     const float id = d != 0.0f ? 1.0f / d : 0.0f;
     int q = __float2int_rz(x * id + 8.5f);
     const uint8_t qc = (uint8_t) (q < 0 ? 0 : (q > 15 ? 15 : q));
-    const uint8_t qhi = __shfl_down_sync(0xffffffffu, qc, 16);
+    const uint8_t qhi = __shfl_down_sync(0xffffffffffffffffULL, qc, 16);
     byte = (uint8_t) (qc | (qhi << 4));
     (void) lane;
     return f16_from_f32(d);

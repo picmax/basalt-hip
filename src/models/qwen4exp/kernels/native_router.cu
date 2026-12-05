@@ -33,12 +33,12 @@ namespace basalt::kernels {
 namespace {
 __device__ __forceinline__ float warp_sum(float value) {
 #pragma unroll
-    for (int mask = 16; mask; mask >>= 1) value += __shfl_xor_sync(0xffffffffu, value, mask, 32);
+    for (int mask = 16; mask; mask >>= 1) value += __shfl_xor_sync(0xffffffffffffffffULL, value, mask, 32);
     return value;
 }
 __device__ __forceinline__ float warp_max(float value) {
 #pragma unroll
-    for (int mask = 16; mask; mask >>= 1) value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, mask, 32));
+    for (int mask = 16; mask; mask >>= 1) value = fmaxf(value, __shfl_xor_sync(0xffffffffffffffffULL, value, mask, 32));
     return value;
 }
 __launch_bounds__(256, 1)
@@ -80,8 +80,8 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
         }
 #pragma unroll
         for (int mask = 16; mask; mask >>= 1) {
-            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
-            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            const float other = __shfl_xor_sync(0xffffffffffffffffULL, best, mask, 32);
+            const int other_id = __shfl_xor_sync(0xffffffffffffffffULL, expert, mask, 32);
             if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
         }
         if ((expert & 31) == lane) {
@@ -144,7 +144,7 @@ __global__ void route_prior(const float* __restrict__ logits, ResidentTabs held,
             int hit = 16;
 #pragma unroll
             for (int i = 15; i >= 0; --i) if (u[i] == best) hit = i;
-            const unsigned lanes = __ballot_sync(0xffffffffu, hit < 16);
+            const unsigned lanes = __ballot_sync(0xffffffffffffffffULL, hit < 16);
             if (lane == __ffs(lanes) - 1) {
 #pragma unroll
                 for (int i = 0; i < 16; ++i) if (i == hit) u[i] = -INFINITY;
@@ -162,10 +162,10 @@ __global__ void route_prior(const float* __restrict__ logits, ResidentTabs held,
         }
 #pragma unroll
         for (int mask = 16; mask; mask >>= 1) {
-            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
-            const float other_prob = __shfl_xor_sync(0xffffffffu, prob, mask, 32);
-            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
-            const int other_in = __shfl_xor_sync(0xffffffffu, in, mask, 32);
+            const float other = __shfl_xor_sync(0xffffffffffffffffULL, best, mask, 32);
+            const float other_prob = __shfl_xor_sync(0xffffffffffffffffULL, prob, mask, 32);
+            const int other_id = __shfl_xor_sync(0xffffffffffffffffULL, expert, mask, 32);
+            const int other_in = __shfl_xor_sync(0xffffffffffffffffULL, in, mask, 32);
             if (other > best || (other == best && other_id < expert)) { best = other; prob = other_prob; expert = other_id; in = other_in; }
         }
         if ((expert & 31) == lane) {
@@ -179,8 +179,8 @@ __global__ void route_prior(const float* __restrict__ logits, ResidentTabs held,
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < 10) weights[lane] = selected * inverse_selected_sum;
     if (counts != nullptr) {
-        const unsigned changed = __ballot_sync(0xffffffffu, lane < 10 && selected < tenth);
-        const unsigned outside = __ballot_sync(0xffffffffu, lane < 10 && selected_res == 0);
+        const unsigned changed = __ballot_sync(0xffffffffffffffffULL, lane < 10 && selected < tenth);
+        const unsigned outside = __ballot_sync(0xffffffffffffffffULL, lane < 10 && selected_res == 0);
         if (lane == 0) {
             atomicAdd(&counts[3], 10ull);
             atomicAdd(&counts[4], (unsigned long long) __popc(changed));

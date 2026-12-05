@@ -128,6 +128,11 @@ inline bool pdl_launch_wanted() {
 template <typename... KArgs, typename... Args>
 inline void launch_pdl(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream,
                        Args... args) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // No programmatic dependent launch on this backend: the plain launch is the whole of it.
+    hipLaunchKernelGGL(kernel, grid, block, smem, stream, args...);
+    return;
+#endif
 #if defined(PDL_LAUNCH)
     PdlState& ps = pdl_state();
     if (ps.on) {

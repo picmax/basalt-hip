@@ -1,5 +1,14 @@
 # QFN (Qwen3.8-Flash-Next) targets. Per-file flags (--use_fast_math) are set in CMakeLists.txt by source path.
 
+# HIP: the same CUDA sources, compiled by hipcc. The model's kernels are written against the CUDA surface
+# (__shfl_sync / __ballot_sync / mma fragments) that include/basalt/hip_shim and hip_wmma.cuh answer on RDNA 4.
+if(BASALT_BACKEND STREQUAL "HIP")
+  file(GLOB _qwen4exp_hip_sources
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen4exp/kernels/*.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen4exp/prefill/*.cu)
+  set_source_files_properties(${_qwen4exp_hip_sources} PROPERTIES LANGUAGE HIP)
+endif()
+
 # The model's CUDA kernels: GDN, gated residual, QSA, heads, router, shared expert, verify, KV, control vectors.
 add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/ngram.cpp
@@ -45,7 +54,8 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/qsa_select.cu
   src/models/qwen4exp/kernels/verify_kernels.cu
   src/models/qwen4exp/kernels/dense_tc.cu
-  src/models/qwen4exp/kernels/mid_chain.cu
+  $<$<STREQUAL:${BASALT_BACKEND},HIP>:src/models/qwen4exp/kernels/mid_chain_hip.cpp>
+  $<$<NOT:$<STREQUAL:${BASALT_BACKEND},HIP>>:src/models/qwen4exp/kernels/mid_chain.cu>
   src/models/qwen4exp/kernels/qsa_mid.cu
   src/models/qwen4exp/kernels/hc_fused.cu
   src/models/qwen4exp/kernels/hc8_gr.cu)
@@ -133,4 +143,6 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
   src/models/qwen4exp/prefill/combine.cpp
   src/models/qwen4exp/prefill/handoff.cpp)
 target_include_directories(model_qwen4exp_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
-target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine ${_gpu_blas_target} CUDA::cublasLt ${_gpu_runtime_target})
+target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine ${_gpu_blas_target}
+  $<$<STREQUAL:${BASALT_BACKEND},CUDA>:CUDA::cublasLt>
+  $<$<STREQUAL:${BASALT_BACKEND},HIP>:roc::hipblaslt> ${_gpu_runtime_target})

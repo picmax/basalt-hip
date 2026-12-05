@@ -26,6 +26,8 @@
 #include <unordered_map>
 #include <vector>
 #include "basalt/log.hpp"
+#include <stdexcept>
+#include "basalt/kernels/hip_wmma.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -85,7 +87,11 @@ __device__ __forceinline__ void hc_q8_1_store(float xi, HcQ81* __restrict__ y, i
 // native_quantize_q8_1's arithmetic (its file is built with --use_fast_math: approximate flush-to-zero divisions)
 __device__ __forceinline__ float div_approx_ftz(float a, float b) {
     float r;
+#if defined(__HIP_PLATFORM_AMD__)
+    r = __fdividef(a, b);
+#else
     asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+#endif
     return r;
 }
 __device__ __forceinline__ void hc_q8_1_store_native(float xi, HcQ81* __restrict__ y, int ib, int lane) {
@@ -157,6 +163,12 @@ static_assert(sizeof(g_hc_q8cnt) / sizeof(g_hc_q8cnt[0]) == NSLOT, "a q8_1 count
 // A tensor map as a kernel argument. The descriptor type is aligned more strictly than the hardware needs on newer
 // toolkits, and a by-value argument with that alignment is not representable on every host compiler, so the argument
 // carries the bytes at the boundary the hardware requires and the kernel reads them as descriptors.
+#if defined(__HIP_PLATFORM_AMD__)
+// No TMA descriptors exist here.  The launch struct still carries them by value, so the type has to be
+// complete; nothing builds or reads one (hc_fused_supported() is false and no map is ever encoded).
+struct CUtensorMap { alignas(64) unsigned char bytes[128]; };
+#endif
+
 struct alignas(64) TmaDesc {
     unsigned long long w[16];
 };
@@ -186,6 +198,21 @@ static_assert(alignof(CUtensorMap) >= 64, "CUtensorMap lost its alignas: the bui
 static_assert(offsetof(HcLaunch, tm) % 64 == 0, "the TMA descriptors must sit on the map boundary");
 
 // ---------------------------------------------------------------- primitives
+#if defined(__HIP_PLATFORM_AMD__)
+// RDNA 4 has no TMA, no mbarriers and no tensor maps.  Nothing in this group runs: hc_fused_supported() is
+// false here and callers take the plain hyper-connection path.  The bodies exist so the kernel that wraps
+// them still compiles, as dead code.
+__device__ __forceinline__ unsigned smem_u32(const void*) { return 0u; }
+__device__ __forceinline__ void mbar_init(uint64_t*, unsigned) {}
+__device__ __forceinline__ void mbar_expect_tx(uint64_t*, unsigned) {}
+__device__ __forceinline__ void mbar_wait(uint64_t*, unsigned) {}
+__device__ __forceinline__ void mbar_arrive(uint64_t*) {}
+__device__ __forceinline__ void bulk_g2s(void*, const void*, unsigned, uint64_t*) {}
+__device__ __forceinline__ void tma_2d(void*, const CUtensorMap*, int, int, uint64_t*) {}
+__device__ __forceinline__ void tma_3d(void*, const CUtensorMap*, int, int, int, uint64_t*) {}
+__device__ __forceinline__ void tma_4d(void*, const CUtensorMap*, int, int, int, int, uint64_t*) {}
+__device__ __forceinline__ void prefetch_l2(const void*, size_t) {}
+#else
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_init(uint64_t* bar, unsigned count) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(bar)), "r"(count) : "memory");
@@ -231,31 +258,48 @@ __device__ __forceinline__ void prefetch_l2(const void* p, size_t bytes) {   // 
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(c + o), "r"(sz) : "memory");
     }
 }
+#endif  // __HIP_PLATFORM_AMD__
 // DBG: the bench's phase times (a separate instantiation of the kernel); otherwise no code at all
 template <bool DBG>
 __device__ __forceinline__ void stamp(unsigned long long* dbg, int b, int i, int tid) {
     if constexpr (DBG) {
         if (dbg != nullptr && tid == 0) {
             unsigned long long t;
+#if defined(__HIP_PLATFORM_AMD__)
+            t = clock64();
+#else
             asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
             dbg[b * 16 + i] = t;
         }
     }
 }
 __device__ __forceinline__ unsigned ld_acquire(const unsigned* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#else
     unsigned v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
+#endif
 }
 // A value carried with the read's tag in one 64-bit access: a reader that sees the tag sees the value.
 __device__ __forceinline__ unsigned long long ld_tagged_raw(const unsigned long long* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+#else
     unsigned long long v;
     asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
     return v;
+#endif
 }
 __device__ __forceinline__ void st_tagged(unsigned long long* p, float v, unsigned tag) {
     const unsigned long long x = ((unsigned long long) tag << 32) | __float_as_uint(v);
+#if defined(__HIP_PLATFORM_AMD__)
+    __atomic_store_n(p, x, __ATOMIC_RELAXED);
+#else
     asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" ::"l"(p), "l"(x) : "memory");
+#endif
 }
 // Reads again, all together, every value of w whose tag is not `tag` (addr(i): its address), until none is missing.
 template <int M, class F>
@@ -288,6 +332,26 @@ __device__ __forceinline__ void cta_wait(const unsigned* ctr, unsigned target, i
     __syncthreads();
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// The fast-math sequence's flush-to-zero forms.  RDNA 4 flushes single-precision denormals in these
+// operations the same way, so the C++ operators reproduce them without the PTX.
+__device__ __forceinline__ float fma_ftz(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
+__device__ __forceinline__ float add_ftz(float a, float b) { return a + b; }
+__device__ __forceinline__ float sub_ftz(float a, float b) { return a - b; }
+__device__ __forceinline__ float mul_ftz(float a, float b) { return a * b; }
+__device__ __forceinline__ float max_ftz(float a, float b) { return fmaxf(a, b); }
+__device__ __forceinline__ float ex2_ftz(float a) { return exp2f(a); }
+__device__ __forceinline__ float rcp_ftz(float a) { return 1.0f / a; }
+__device__ __forceinline__ float expf_fast(float x) { return __expf(x); }
+__device__ __forceinline__ float warp_sum_ftz(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o);
+    return v;
+}
+__device__ __forceinline__ float warp_max_ftz(float v) {
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor(v, o));
+    return v;
+}
+#else
 // the flush-to-zero single-precision operations of a fast-math build
 __device__ __forceinline__ float fma_ftz(float a, float b, float c) {
     float d;
@@ -335,6 +399,7 @@ __device__ __forceinline__ float warp_max_ftz(float v) {
     for (int o = 16; o > 0; o >>= 1) v = max_ftz(v, __shfl_xor_sync(0xffffffffu, v, o, 32));
     return v;
 }
+#endif  // __HIP_PLATFORM_AMD__
 
 // fused_gr.cu's operations
 __device__ __forceinline__ float warp_sum(float v) {
@@ -659,9 +724,13 @@ __device__ void hc_up_rout(const HcFusedArgs& a, UpSlice sl, int tid, char* smem
 // (2 t4 + 8, 2 t4 + 9), so a token's lo loads as one float4 per half.  lo is split into f16 hi + lo parts; each
 // group's sums are scaled by their row's scale into the fp32 total.
 __device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__HIP_PLATFORM_AMD__)
+    hip_wmma::mma_m16n8k16_f16(c, a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ void split_f16(float a, float b, uint32_t& hi, uint32_t& lo) {
     const __half2 h = __floats2half2_rn(a, b);
@@ -697,8 +766,12 @@ __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char*
 #pragma unroll
     for (int s = 0; s < NG8; ++s) {
         uint32_t q[4];
+#if defined(__HIP_PLATFORM_AMD__)
+        hip_wmma::ldsm_x4(q[0], q[1], q[2], q[3], (const void*) (uintptr_t) (addr + s * ks));
+#else
         asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
             : "=r"(q[0]), "=r"(q[1]), "=r"(q[2]), "=r"(q[3]) : "r"(addr + s * ks));
+#endif
         float gh[4] = {0.f, 0.f, 0.f, 0.f}, gl[4] = {0.f, 0.f, 0.f, 0.f};   // the group's hi and lo chains
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
@@ -1040,7 +1113,11 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
                 while (ld_acquire(&sy->down.v) < (unsigned) CN_ND) {}
                 stamp<DBG>(dbg, b, 11, 0);
                 if (lst) {
+#if defined(__HIP_PLATFORM_AMD__)
+                    __threadfence();
+#else
                     asm volatile("fence.proxy.async;" ::: "memory");
+#endif
                     mbar_expect_tx(&lbar, lst_p + lst_s);
                     bulk_g2s(lsm, L.cnp, lst_p, &lbar);
                     bulk_g2s(lsm + T * CN_HS * CN_ROWS, L.cns, lst_s, &lbar);
@@ -1407,11 +1484,26 @@ size_t hc8_bytes() {
     return g_hc8_bytes;
 }
 
-bool hc_fused_supported() { return dev_info().ok; }
+bool hc_fused_supported() {
+#if defined(__HIP_PLATFORM_AMD__)
+    return false;   // no cuTensorMapEncodeTiled: the plain path serves every caller
+#else
+    return dev_info().ok;
+#endif
+}
 void hc_fused_init() { (void) dev_info(); }
 
 void hc_fused_set_debug(unsigned long long* dbg) { g_dbg = dbg; }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// No driver entry point for cuTensorMapEncodeTiled exists here, so no descriptor can be built and no fused
+// read can run.  hc_fused_supported() says so, and callers take the plain path; these keep the promised symbols.
+void hc_fused_read(const HcFusedArgs&, void* stream) {
+    (void) stream;
+    throw std::logic_error("hc_fused_read is not available in a HIP build");
+}
+void hc_test_hold_sms(int, int*, int*, void*) {}
+#else
 // cuTensorMapEncodeTiled from the driver; the maps of a read's 8-bit matrices, kept per q_down.
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
@@ -1556,3 +1648,5 @@ void hc_test_hold_sms(int k, int* go, int* started, void* stream) {
 
 #endif
 }  // namespace basalt::kernels
+
+#endif  // __HIP_PLATFORM_AMD__

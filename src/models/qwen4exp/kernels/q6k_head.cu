@@ -15,6 +15,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/log.hpp"
+#include "basalt/kernels/dm_hip_compat.cuh"
+#include "basalt/kernels/hip_wmma.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -232,9 +234,9 @@ __global__ void __launch_bounds__(WPB * WARP) q6k_head_top1_kernel(const Q6KBloc
     }
     for (int off = 16; off > 0; off >>= 1) {
         Top o;
-        o.m = __shfl_xor_sync(0xffffffffu, g.m, off);
-        o.idx = __shfl_xor_sync(0xffffffffu, g.idx, off);
-        o.s = __shfl_xor_sync(0xffffffffu, g.s, off);
+        o.m = __shfl_xor_sync(0xffffffffffffffffULL, g.m, off);
+        o.idx = __shfl_xor_sync(0xffffffffffffffffULL, g.idx, off);
+        o.s = __shfl_xor_sync(0xffffffffffffffffULL, g.s, off);
         g.merge(o);
     }
     if (lane == 0) wt[warp] = g;
@@ -377,9 +379,13 @@ struct VScratch {   // the scoring kernel's last block leaves its part zeroed fo
 };
 
 __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__HIP_PLATFORM_AMD__)
+    hip_wmma::mma_m16n8k32_s8(c, (int) a[0], (int) a[1], (int) a[2], (int) a[3], (int) b0, (int) b1);
+#else
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
+#endif
 }
 
 // One thread per (row, group): the group's dequantized Q6_K values fitted as head_proxy.cuh fits them, its levels
@@ -515,7 +521,7 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
     }
     // the block's column maxima (16 lanes per column) into the histogram
 #pragma unroll
-    for (int o = 8; o; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
+    for (int o = 8; o; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffffffffffULL, vmax, o));
     if ((lane & 15) == 0 && ocol < NC && vmax > __int_as_float(0xff800000)) {
         const int bin = min(VHIST - 1, max(0, (int) floorf(vmax * VBIN) + VHIST / 2));
         atomicAdd(&vs->hist[ocol][bin], 1u);
@@ -536,7 +542,7 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
 #pragma unroll
         for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
 #pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffffffffffULL, v[i]);
         unsigned run = 0, row_v = 0;
         int row = -1;
 #pragma unroll
@@ -550,10 +556,10 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
             unsigned suf = row_v;   // this bin's count and those of the bins above it in the row
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-                const unsigned u = __shfl_down_sync(0xffffffffu, suf, o);
+                const unsigned u = __shfl_down_sync(0xffffffffffffffffULL, suf, o);
                 if (lane + o < 32) suf += u;
             }
-            const unsigned m = __ballot_sync(0xffffffffu, run + suf >= (unsigned) VKEEP);
+            const unsigned m = __ballot_sync(0xffffffffffffffffULL, run + suf >= (unsigned) VKEEP);
             bin = row * 32 + 31 - __clz((int) m);
         }
         if (lane == 0)   // fewer than VKEEP maxima, or the lowest bin: every row
@@ -608,15 +614,15 @@ __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* 
         int pre = cnt;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int u = __shfl_up_sync(0xffffffffu, pre, o);
+            const int u = __shfl_up_sync(0xffffffffffffffffULL, pre, o);
             if (lane >= o) pre += u;
         }
-        const int wtot = __shfl_sync(0xffffffffu, pre, 31);
+        const int wtot = __shfl_sync(0xffffffffffffffffULL, pre, 31);
         bool full = false;   // the list cannot take another step
         if (wtot > 0) {
             unsigned base = 0;
             if (lane == 31) base = atomicAdd(&count, (unsigned) wtot);
-            base = __shfl_sync(0xffffffffu, base, 31);
+            base = __shfl_sync(0xffffffffffffffffULL, base, 31);
             full = base + (unsigned) wtot > (unsigned) (VLIST - 4 * step);
             base += (unsigned) (pre - cnt);
             for (int b = 0; b < 4; ++b)

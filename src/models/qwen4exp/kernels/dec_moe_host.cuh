@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/dec_moe_host.cuh - the decode MoE tail's launchers, on dec_moe.cuh and dec_moe_kernels.cuh (one TU: dec_moe.cu).
 #pragma once
+#include "basalt/kernels/dm_hip_compat.cuh"
 
 namespace basalt::kernels {
 
@@ -293,7 +294,13 @@ static const void* dm_peer_fn(bool q2, bool mix = false) {
 int dec_moe_peer_blocks(bool q2) {
     int dev = 0, sms = 0, coop = 0, per = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&coop,
+#if defined(__HIP_PLATFORM_AMD__)
+                                                      hipDeviceAttributeCooperativeLaunch,
+#else
+                                                      cudaDevAttrCooperativeLaunch,
+#endif
+                                                      dev) != cudaSuccess ||
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_peer_fn(q2), kDmThreads, 0) != cudaSuccess) {
         cudaGetLastError();
         return 0;
@@ -306,7 +313,11 @@ bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2)
     DmPeerArgs args = a;
     args.gu2 = 1;
     void* params[] = {&args};
+    #if defined(__HIP_PLATFORM_AMD__)
+    const hipError_t e = hipLaunchCooperativeKernel(reinterpret_cast<const void*>(dm_peer_fn(q2, a.mixl != nullptr)),
+#else
     const cudaError_t e = cudaLaunchCooperativeKernel(dm_peer_fn(q2, a.mixl != nullptr),
+#endif
                                                       dim3((unsigned) blocks),
                                                       dim3(kDmThreads), params, 0, (cudaStream_t) stream);
     if (e != cudaSuccess) {
@@ -370,6 +381,14 @@ bool dec_moe_zero_words(unsigned int* p, int n, void* stream) {
 template<typename F>
 void dm_vram_launch(F kernel, int blocks, void* stream, const DmPlan* plan, const block_q8_1* xq, NativeExpertLayout L,
                     float* gate, float* up, float* out, unsigned int* sync) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // HIP has no launch-attribute struct for this: the cooperative entry point is the attribute.
+    const DmPlan* pp = plan; const block_q8_1* xp = xq; NativeExpertLayout lp = L;
+    float* gp = gate; float* up_p = up; float* op = out; unsigned int* sp = sync;
+    void* params[] = {&pp, &xp, &lp, &gp, &up_p, &op, &sp};
+    const cudaError_t e = hipLaunchCooperativeKernel(reinterpret_cast<const void*>(kernel), dim3((unsigned) blocks),
+                                                     dim3(kDmThreads), params, 0, (cudaStream_t) stream);
+#else
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3((unsigned) blocks);
     cfg.blockDim = dim3(kDmThreads);
@@ -380,6 +399,7 @@ void dm_vram_launch(F kernel, int blocks, void* stream, const DmPlan* plan, cons
     cfg.attrs = at;
     cfg.numAttrs = 1;
     const cudaError_t e = cudaLaunchKernelEx(&cfg, kernel, plan, xq, L, gate, up, out, sync);
+#endif
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "dec_moe_vram: %s", cudaGetErrorString(e));
         std::exit(1);
@@ -436,11 +456,15 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
             std::exit(1);
         }
         switch (L.gu_type * 100 + L.d_type) {
+#if defined(__HIP_PLATFORM_AMD__)
+#define DM_T(TG, TD) case TG * 100 + TD: blocks = 0; break;   // no TMA kernel: the plain path below serves it
+#else
 #define DM_T(TG, TD) case TG * 100 + TD: \
             blocks = dm_vram_tma_blocks<TG, TD>(); \
             if (blocks > 0) dm_vram_launch(dm_vram_tma_kernel<TG, TD>, blocks, stream, plan, (const block_q8_1*) xq, L, \
                                            gate, up, out, sync); \
             break;
+#endif
             DM_PAIRS(DM_T)
 #undef DM_T
             default: break;
