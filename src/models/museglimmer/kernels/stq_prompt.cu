@@ -409,7 +409,7 @@ __device__ __forceinline__ int hp_swz8(int row, int chunk) { return (chunk ^ (ro
 template<class Policy>
 __global__ void __launch_bounds__(256, 2) stq_prompt_gemm_hip_kernel(PromptGemmArgs a) {
     using LW = typename Policy::LW;
-    constexpr int BM = 128, BN = 64, BK = 64;
+    constexpr int BM = 64, BN = 64, BK = 64;
     __shared__ __align__(16) uint16_t sA[BM][BK];
     __shared__ __align__(16) uint16_t sW[BN][BK];
 
@@ -428,29 +428,27 @@ __global__ void __launch_bounds__(256, 2) stq_prompt_gemm_hip_kernel(PromptGemmA
     const int wn = warp & 3;
     const int l16 = lane & 15, hi_l = lane >> 4;
     const int g = lane >> 2, t = lane & 3;
-    const int rr = tid >> 1, b32 = tid & 1;
+    const int rr = tid >> 2, part = tid & 3;   // staging: row rr (0..63), ktile part (0..3)
     const int tok_row = m0 + rr;
     const __half* hi_plane = a.hi + (size_t) m * (size_t) a.M * (size_t) a.K;
     float* om = a.out + (size_t) m * (size_t) a.M * (size_t) a.ld_y;
     const int n_stages = a.K / 64;
 
     struct StageReg {
-        uint4 act[2][2];      // [ktile j][0 = first 8 stored halves, 1 = second 8]
+        uint4 act[2];         // 0 = first 8 stored halves, 1 = second 8
         uint32_t ww[2][4];    // [tile q][word]
     };
     auto fetch_stage = [&](int st, StageReg& r) {
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int kt_local = b32 * 2 + j;
-            const int gk = st * 64 + kt_local * 16;
+        {
+            const int gk = st * 64 + part * 16;
             uint4 A = make_uint4(0u, 0u, 0u, 0u), B = make_uint4(0u, 0u, 0u, 0u);
             if (tok_row < a.M) {
                 const uint4* p = reinterpret_cast<const uint4*>(hi_plane + (size_t) tok_row * (size_t) a.K + gk);
                 A = p[0];
                 B = p[1];
             }
-            r.act[j][0] = A;
-            r.act[j][1] = B;
+            r.act[0] = A;
+            r.act[1] = B;
         }
 #pragma unroll
         for (int q = 0; q < 2; ++q) {
@@ -467,22 +465,20 @@ __global__ void __launch_bounds__(256, 2) stq_prompt_gemm_hip_kernel(PromptGemmA
         }
     };
 
-    hp_f32x8 rh[4];
-    hp_f32x8 c[4];
+    hp_f32x8 rh[2];
+    hp_f32x8 c[2];
 #pragma unroll
-    for (int mt = 0; mt < 4; ++mt) { rh[mt] = {}; c[mt] = {}; }
+    for (int mt = 0; mt < 2; ++mt) { rh[mt] = {}; c[mt] = {}; }
 
     StageReg cur;
     fetch_stage(0, cur);
 #pragma unroll 1
     for (int st = 0; st < n_stages; ++st) {
         // store this stage's prefetched values into shared
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int kt_local = b32 * 2 + j;
-            const uint4 A = cur.act[j][0], B = cur.act[j][1];
-            *reinterpret_cast<uint4*>(&sA[rr][hp_swz8(rr, 2 * kt_local)]) = make_uint4(A.x, A.z, B.x, B.z);
-            *reinterpret_cast<uint4*>(&sA[rr][hp_swz8(rr, 2 * kt_local + 1)]) = make_uint4(A.y, A.w, B.y, B.w);
+        {
+            const uint4 A = cur.act[0], B = cur.act[1];
+            *reinterpret_cast<uint4*>(&sA[rr][hp_swz8(rr, 2 * part)]) = make_uint4(A.x, A.z, B.x, B.z);
+            *reinterpret_cast<uint4*>(&sA[rr][hp_swz8(rr, 2 * part + 1)]) = make_uint4(A.y, A.w, B.y, B.w);
         }
 #pragma unroll
         for (int q = 0; q < 2; ++q) {
@@ -504,7 +500,7 @@ __global__ void __launch_bounds__(256, 2) stq_prompt_gemm_hip_kernel(PromptGemmA
         if (st + 1 < n_stages) fetch_stage(st + 1, nxt);
         if ((st & 1) == 0) {
 #pragma unroll
-            for (int mt = 0; mt < 4; ++mt) c[mt] = {};
+            for (int mt = 0; mt < 2; ++mt) c[mt] = {};
         }
         {
             const int rowW = wn * 16 + l16;
@@ -513,8 +509,8 @@ __global__ void __launch_bounds__(256, 2) stq_prompt_gemm_hip_kernel(PromptGemmA
                 const int chunk = ks * 2 + hi_l;
                 const hp_f16x8 bvec = *reinterpret_cast<const hp_f16x8*>(&sW[rowW][hp_swz8(rowW, chunk)]);
 #pragma unroll
-                for (int mt = 0; mt < 4; ++mt) {
-                    const int rowA = wm * 64 + mt * 16 + l16;
+                for (int mt = 0; mt < 2; ++mt) {
+                    const int rowA = wm * 32 + mt * 16 + l16;
                     const hp_f16x8 avec = *reinterpret_cast<const hp_f16x8*>(&sA[rowA][hp_swz8(rowA, chunk)]);
                     c[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvec, c[mt]);
                 }
@@ -525,8 +521,8 @@ __global__ void __launch_bounds__(256, 2) stq_prompt_gemm_hip_kernel(PromptGemmA
             const int b128 = st >> 1;
             const float* inv_b = a.inv + ((size_t) m * (size_t) nb + (size_t) b128) * (size_t) a.M;
 #pragma unroll
-            for (int mt = 0; mt < 4; ++mt) {
-                const int tok = m0 + wm * 64 + mt * 16 + hi_l * 8;
+            for (int mt = 0; mt < 2; ++mt) {
+                const int tok = m0 + wm * 32 + mt * 16 + hi_l * 8;
                 float iv[8];
 #pragma unroll
                 for (int q = 0; q < 8; ++q) iv[q] = __ldg(inv_b + min(tok + q, a.M - 1));
@@ -539,8 +535,8 @@ __global__ void __launch_bounds__(256, 2) stq_prompt_gemm_hip_kernel(PromptGemmA
 
     const int row_out = block_n * 64 + wn * 16 + l16;
 #pragma unroll
-    for (int mt = 0; mt < 4; ++mt) {
-        const int tok0 = m0 + wm * 64 + mt * 16 + hi_l * 8;
+    for (int mt = 0; mt < 2; ++mt) {
+        const int tok0 = m0 + wm * 32 + mt * 16 + hi_l * 8;
 #pragma unroll
         for (int q = 0; q < 8; ++q) {
             const int tok = tok0 + q;
@@ -604,7 +600,7 @@ void validate_prompt_mat(const StqDenseMat& m, int M, const StqPromptScratch& sc
 
 template<bool ACC_F16>
 void launch_prompt_gemm_t(const PromptGemmArgs& a, cudaStream_t st) {
-    const dim3 grd((unsigned) (a.n_mat * (a.strip_rows / 64)), (unsigned) ((a.M + 127) / 128));
+    const dim3 grd((unsigned) (a.n_mat * (a.strip_rows / 64)), (unsigned) ((a.M + 63) / 64));
     const dim3 blk(32 * kPromptWarps);
 #if defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__)
     static const bool use_old = std::getenv("BASALT_STQ_OLD") != nullptr;
