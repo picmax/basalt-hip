@@ -213,10 +213,13 @@ __global__ void __launch_bounds__(RG * 32, 1) attn_mma_kernel(MmaArgs a, int row
     // the queries as A fragments: 8 steps of 16 dims, as two fp16 terms (the rounding and what it leaves), so the scores
     // keep the fp32 queries' precision
     constexpr bool kNativeQK = (KF == (int) KvType::I8 || KF == (int) KvType::F8) || (KF != (int) KvType::N4 && !R::kFrag);
+    constexpr bool kNativePV = kNativeQK;
     unsigned qf[KS][4], ql[KS][4];
     uint4 qn[kNativeQK ? KS : 1];
     uint4 qn2[kNativeQK ? KS : 1];
-    __shared__ float sScore[kNativeQK ? RG : 1][16][17];
+    __shared__ __align__(16) float sScore[kNativeQK ? RG : 1][16][17];
+    __shared__ float sAlpha[kNativePV ? RG : 1][16];
+    __shared__ float sML[kNativePV ? RG : 1][2][16];
 
     constexpr bool kDirect = KF == (int) KvType::F16;
     const int32_t* tt_single = (RG == 1 && a.tree) ? a.tree + (size_t) r0 * kTreeSlots : nullptr;
@@ -381,6 +384,11 @@ __global__ void __launch_bounds__(RG * 32, 1) attn_mma_kernel(MmaArgs a, int row
     float o[NT][4];
 #pragma unroll
     for (int i = 0; i < NT; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    f32x8_t oN[kNativePV ? 8 : 1];
+    if constexpr (kNativePV) {
+#pragma unroll
+        for (int db = 0; db < 8; ++db) oN[db] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    }
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
 
     // the tile's scores (keys at Kt) into s, then (soft_pv) the online softmax and its values (at Vt) into o;
@@ -488,11 +496,61 @@ __global__ void __launch_bounds__(RG * 32, 1) attn_mma_kernel(MmaArgs a, int row
                 }
             l[e] = l[e] * corr + sum;
             m[e] = mn;
+            if constexpr (kNativePV) {
+                const int head = g + 8 * e;
 #pragma unroll
-            for (int dt = 0; dt < HD / 8; ++dt) {
-                o[dt][2 * e] *= corr;
-                o[dt][2 * e + 1] *= corr;
+                for (int nt = 0; nt < kKeys / 8; ++nt)
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        const int key = nt * 8 + 2 * t + c;
+                        reinterpret_cast<__half*>(&sScore[rg][0][0])[head * 24 + key] = __float2half_rn(p[e][nt][c]);
+                    }
+                if (t == 0) sAlpha[rg][head] = corr;
+            } else {
+#pragma unroll
+                for (int dt = 0; dt < HD / 8; ++dt) {
+                    o[dt][2 * e] *= corr;
+                    o[dt][2 * e + 1] *= corr;
+                }
             }
+        }
+        if constexpr (kNativePV) {
+            asm volatile("" ::: "memory");
+            __syncwarp();
+            asm volatile("" ::: "memory");
+            const int l16 = lane & 15, hk = lane >> 4;
+            const uint16_t* ph = reinterpret_cast<const uint16_t*>(&sScore[rg][0][0]);
+            const uint4 pu = *reinterpret_cast<const uint4*>(ph + l16 * 24 + hk * 8);
+            const f16x8_t pf = *reinterpret_cast<const f16x8_t*>(&pu);
+#pragma unroll
+            for (int db = 0; db < 8; ++db) {
+                const int dim = db * 16 + l16;
+                uint32_t bw[4];
+                if constexpr (kRawFrag) {
+                    const uint8_t* Rt = reinterpret_cast<const uint8_t*>(Vt);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int k0 = hk * 8 + 2 * j, k1 = k0 + 1;
+                        bw[j] = conv2(Rt, kKeys + k0, dim, kKeys + k1, dim);
+                    }
+                } else {
+                    const __half* vh = reinterpret_cast<const __half*>(Vt);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const __half h0 = vh[(size_t) (hk * 8 + 2 * j) * C::kLd + dim];
+                        const __half h1 = vh[(size_t) (hk * 8 + 2 * j + 1) * C::kLd + dim];
+                        const __half2 hp = __halves2half2(h0, h1);
+                        bw[j] = *reinterpret_cast<const uint32_t*>(&hp);
+                    }
+                }
+                const uint4 vu = make_uint4(bw[0], bw[1], bw[2], bw[3]);
+                const f16x8_t vf = *reinterpret_cast<const f16x8_t*>(&vu);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) oN[db][j] *= sAlpha[rg][hk * 8 + j];
+                oN[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(pf, vf, oN[db]);
+            }
+            __syncwarp();
+            return;
         }
 #pragma unroll
         for (int kb = 0; kb < kKeys / 16; ++kb) {   // 16 keys a step
@@ -690,17 +748,51 @@ __global__ void __launch_bounds__(RG * 32, 1) attn_mma_kernel(MmaArgs a, int row
             }
         }
     }
+    if constexpr (kNativePV) {
 #pragma unroll
-    for (int e = 0; e < 2; ++e) {
-        const float L = quad_sum(l[e]);
-        if (!rok[e] || !wact) continue;
-        // the chunk's unnormalized output, its max (natural log units) and sum (attn_split.cuh)
-        const size_t at = ((size_t) rrow[e] * sh.n_head + rhead[e]) * kMaxChunks + ch;
-        float* out = a.out + at * HD + 2 * t;
-        if (t == 0)
-            *reinterpret_cast<float2*>(a.out + part_ml(rows, sh.n_head) + 2 * at) = make_float2(m[e] * 0.6931471805599453f, L);
+        for (int e = 0; e < 2; ++e) {
+            const float L = quad_sum(l[e]);
+            if (t == 0) {
+                sML[rg][0][g + 8 * e] = m[e];
+                sML[rg][1][g + 8 * e] = L;
+            }
+        }
+        __syncwarp();
+        if (wact) {
+            const int l16 = lane & 15, hk = lane >> 4;
+            if (l16 == 0) {
 #pragma unroll
-        for (int dt = 0; dt < NT; ++dt) *reinterpret_cast<float2*>(out + dt * 8) = make_float2(o[dt][2 * e], o[dt][2 * e + 1]);
+                for (int j = 0; j < 8; ++j) {
+                    const int hd = hk * 8 + j;
+                    if (hd >= G) continue;
+                    const size_t at = ((size_t) rrow[0] * sh.n_head + (size_t) h * G + hd) * kMaxChunks + ch;
+                    *reinterpret_cast<float2*>(a.out + part_ml(rows, sh.n_head) + 2 * at) =
+                        make_float2(sML[rg][0][hd] * 0.6931471805599453f, sML[rg][1][hd]);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int hd = hk * 8 + j;
+                if (hd >= G) continue;
+                const size_t at = ((size_t) rrow[0] * sh.n_head + (size_t) h * G + hd) * kMaxChunks + ch;
+                float* out = a.out + at * HD;
+#pragma unroll
+                for (int db = 0; db < 8; ++db) out[db * 16 + l16] = oN[db][j];
+            }
+        }
+    } else {
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const float L = quad_sum(l[e]);
+            if (!rok[e] || !wact) continue;
+            // the chunk's unnormalized output, its max (natural log units) and sum (attn_split.cuh)
+            const size_t at = ((size_t) rrow[e] * sh.n_head + rhead[e]) * kMaxChunks + ch;
+            float* out = a.out + at * HD + 2 * t;
+            if (t == 0)
+                *reinterpret_cast<float2*>(a.out + part_ml(rows, sh.n_head) + 2 * at) = make_float2(m[e] * 0.6931471805599453f, L);
+#pragma unroll
+            for (int dt = 0; dt < NT; ++dt) *reinterpret_cast<float2*>(out + dt * 8) = make_float2(o[dt][2 * e], o[dt][2 * e + 1]);
+        }
     }
 }
 
