@@ -540,9 +540,9 @@ __global__ void __launch_bounds__((BM == 16 ? 128 : 256), 2) stq_dense_wmma_kern
         }
     };
 
-    wd_f32x8 rh[MT], c[MT];
+    wd_f32x8 rh[MT], c[MT][2];
 #pragma unroll
-    for (int mt = 0; mt < MT; ++mt) { rh[mt] = {}; c[mt] = {}; }
+    for (int mt = 0; mt < MT; ++mt) { rh[mt] = {}; c[mt][0] = {}; c[mt][1] = {}; }
     StageReg cur;
     fetch_stage(0, cur);
 #pragma unroll 1
@@ -572,7 +572,7 @@ __global__ void __launch_bounds__((BM == 16 ? 128 : 256), 2) stq_dense_wmma_kern
         if (st + 1 < n_stages) fetch_stage(st + 1, nxt);
         if ((st & 1) == 0) {
 #pragma unroll
-            for (int mt = 0; mt < MT; ++mt) c[mt] = {};
+            for (int mt = 0; mt < MT; ++mt) { c[mt][0] = {}; c[mt][1] = {}; }
         }
         {
             const int rowW = wn * 16 + l16;
@@ -584,7 +584,7 @@ __global__ void __launch_bounds__((BM == 16 ? 128 : 256), 2) stq_dense_wmma_kern
                 for (int mt = 0; mt < MT; ++mt) {
                     const int rowA = wm * 32 + mt * 16 + l16;
                     const wd_f16x8 avec = *reinterpret_cast<const wd_f16x8*>(&sA[rowA][wd_swz8(rowA, chunk)]);
-                    c[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvec, c[mt]);
+                    c[mt][ks & 1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvec, c[mt][ks & 1]);
                 }
             }
         }
@@ -599,7 +599,7 @@ __global__ void __launch_bounds__((BM == 16 ? 128 : 256), 2) stq_dense_wmma_kern
 #pragma unroll
                 for (int q = 0; q < 8; ++q) iv[q] = __ldg(inv_b + min(tok + q, a.T - 1));
 #pragma unroll
-                for (int q = 0; q < 8; ++q) rh[mt][q] = fmaf(c[mt][q], iv[q], rh[mt][q]);
+                for (int q = 0; q < 8; ++q) rh[mt][q] = fmaf(c[mt][0][q] + c[mt][1][q], iv[q], rh[mt][q]);
             }
         }
         if (st + 1 < n_stages) cur = nxt;

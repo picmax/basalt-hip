@@ -826,6 +826,15 @@ __device__ __forceinline__ uint4 wm_pack8(const float v[8]) {
     return make_uint4(w[0], w[1], w[2], w[3]);
 }
 
+__device__ __forceinline__ uint32_t wm_e2m1_h2bits(uint32_t c0, uint32_t c1) {
+    auto one = [](uint32_t c) -> uint32_t {
+        const uint32_t m = c & 7u, e = m >> 1;
+        uint32_t b = m ? (((14u + e) << 10) | ((e ? (m & 1u) : 0u) << 9)) : 0u;
+        return b | ((c & 8u) << 12);
+    };
+    return one(c0) | (one(c1) << 16);
+}
+
 __device__ __forceinline__ float wm_e2m1(uint32_t c) {
     const uint32_t m = c & 7u;
     const uint32_t e = m >> 1;
@@ -838,6 +847,70 @@ __device__ __forceinline__ uint4 wm_pack8_h2(const uint32_t h[4]) { return make_
 
 template <int FMT>
 __device__ __forceinline__ void wm_stage_w(uint16_t* dst, const wgemm::Matrix& m, int64_t K, int bn0, int k0, int tid) {
+    if constexpr (FMT == 2) {
+        const uint8_t* codes = m.w;
+        const uint8_t* scales = m.w + nvfp4p::scale_offset(m.rows, K);
+        uint32_t cws[4] = {0, 0, 0, 0};
+        uint8_t sbs[4] = {0, 0, 0, 0};
+        int valid[4] = {0, 0, 0, 0};
+        int rs[4] = {0, 0, 0, 0}, cs[4] = {0, 0, 0, 0};
+        int cnt = 0;
+        for (int idx = tid; idx < 512; idx += (int) blockDim.x) {
+            const int row = idx >> 3, ch = idx & 7;
+            const int wr = bn0 + row;
+            const int64_t kk = (int64_t) k0 + (int64_t) ch * 8;
+            if (cnt < 4) {
+                rs[cnt] = row; cs[cnt] = ch;
+                if (wr < m.rows && kk < K) {
+                    valid[cnt] = 1;
+                    const uint8_t* crp = codes + (size_t) wr * (size_t) (K / 2);
+                    if (kk + 8 <= K) {
+                        cws[cnt] = *reinterpret_cast<const uint32_t*>(crp + (kk >> 1));
+                    } else {
+                        for (int b = 0; b < 4; ++b) {
+                            const int64_t bi = (kk >> 1) + b;
+                            if (bi < K / 2) cws[cnt] |= (uint32_t) crp[bi] << (8 * b);
+                        }
+                    }
+                    sbs[cnt] = scales[nvfp4p::scale_index(wr, kk >> 4, K)];
+                }
+                ++cnt;
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            if (c >= cnt) break;
+            const int row = rs[c], ch = cs[c];
+            uint32_t hw[4] = {0, 0, 0, 0};
+            if (valid[c]) {
+                const __half_raw hr = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) sbs[c], __NV_E4M3);
+                const __half sh = __half(hr);
+                const __half2 sc2 = __halves2half2(sh, sh);
+                const uint32_t cw = cws[c];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t byte = (cw >> (8 * j)) & 0xffu;
+                    const uint32_t pk = wm_e2m1_h2bits(byte & 0xfu, byte >> 4);
+                    __half2 hv = *reinterpret_cast<const __half2*>(&pk);
+                    hv = __hmul2(hv, sc2);
+                    hw[j] = *reinterpret_cast<const uint32_t*>(&hv);
+                }
+                const int64_t kk = (int64_t) k0 + (int64_t) ch * 8;
+                if (kk + 8 > K) {
+                    const int vd = (int) (K - kk);
+                    if (vd < 8) {
+                        for (int j = 0; j < 4; ++j) {
+                            if (2 * j >= vd) hw[j] = 0;
+                            else if (2 * j + 1 >= vd) hw[j] &= 0xffffu;
+                        }
+                    }
+                }
+            }
+            *reinterpret_cast<uint4*>(&dst[(size_t) row * 64 + (size_t) wm_swz8(row, ch)]) =
+                make_uint4(hw[0], hw[1], hw[2], hw[3]);
+        }
+        return;
+    }
     for (int idx = tid; idx < 512; idx += (int) blockDim.x) {
         const int row = idx >> 3, ch = idx & 7;
         const int wr = bn0 + row;
@@ -863,7 +936,10 @@ __device__ __forceinline__ void wm_stage_w(uint16_t* dst, const wgemm::Matrix& m
                 const uint8_t* codes = m.w;
                 const uint8_t* scales = m.w + nvfp4p::scale_offset(m.rows, K);
                 const int64_t g = kk >> 4;
-                const float sc = e4m3_f(scales[nvfp4p::scale_index(wr, g, K)]);
+                const uint8_t sb = scales[nvfp4p::scale_index(wr, g, K)];
+                const __half_raw hr = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) sb, __NV_E4M3);
+                const __half sh = __half(hr);
+                const __half2 sc2 = __halves2half2(sh, sh);
                 const uint8_t* crp = codes + (size_t) wr * (size_t) (K / 2);
                 uint32_t cw = 0;
                 if (kk + 8 <= K) {
@@ -874,15 +950,27 @@ __device__ __forceinline__ void wm_stage_w(uint16_t* dst, const wgemm::Matrix& m
                         if (bi < K / 2) cw |= (uint32_t) crp[bi] << (8 * b);
                     }
                 }
+                uint32_t hw[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const uint32_t byte = (cw >> (8 * j)) & 0xffu;
-                    v[2 * j] = wm_e2m1(byte & 0xfu) * sc;
-                    v[2 * j + 1] = wm_e2m1(byte >> 4) * sc;
+                    const uint32_t pk = wm_e2m1_h2bits(byte & 0xfu, byte >> 4);
+                    __half2 hv = *reinterpret_cast<const __half2*>(&pk);
+                    hv = __hmul2(hv, sc2);
+                    hw[j] = *reinterpret_cast<const uint32_t*>(&hv);
                 }
                 if (kk + 8 > K) {
-                    for (int i = (int) (K - kk); i < 8; ++i) if (i >= 0) v[i] = 0.f;
+                    const int valid = (int) (K - kk);
+                    if (valid < 8) {
+                        for (int j = 0; j < 4; ++j) {
+                            if (2 * j >= valid) hw[j] = 0;
+                            else if (2 * j + 1 >= valid) hw[j] &= 0xffffu;
+                        }
+                    }
                 }
+                *reinterpret_cast<uint4*>(&dst[(size_t) row * 64 + (size_t) wm_swz8(row, ch)]) =
+                    make_uint4(hw[0], hw[1], hw[2], hw[3]);
+                continue;
             } else if (FMT == 1) {   // Q8 planes: int8 codes then fp16 scales per 32
                 const int8_t* codes = reinterpret_cast<const int8_t*>(m.w);
                 const uint8_t* sc = m.scales ? m.scales : m.w + (size_t) m.rows * (size_t) K;
@@ -928,28 +1016,41 @@ __global__ void __launch_bounds__((BM == 16 ? 128 : 256)) wgemm_wmma_kernel(WmAr
     for (int mt = 0; mt < MT; ++mt) { cG[mt] = {}; cU[mt] = {}; }
 
     for (int64_t k0 = 0; k0 < K; k0 += BK) {
-        for (int idx = tid; idx < BM * 8; idx += (int) blockDim.x) {
-            const int tok = idx >> 3, ch = idx & 7;
-            const int t = m0 + tok;
-            const int64_t kk = k0 + (int64_t) ch * 8;
-            float v[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-            if (t < a.T && kk < K) {
-                const uint16_t* ar = a.act + (size_t) t * (size_t) K + (size_t) kk;
-                if (kk + 8 <= K) {
-                    const uint4 q = *reinterpret_cast<const uint4*>(ar);
-                    const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+        {
+            constexpr int ACH = BM == 16 ? 1 : 2;
+            uint4 raw[ACH];
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        v[2 * j] = f32_from_bf16((uint16_t) (qw[j] & 0xffffu));
-                        v[2 * j + 1] = f32_from_bf16((uint16_t) (qw[j] >> 16));
-                    }
-                } else {
-                    for (int i = 0; i < 8; ++i)
-                        if (kk + i < K) v[i] = f32_from_bf16(ar[i]);
-                }
+            for (int ai = 0; ai < ACH; ++ai) {
+                const int idx = tid + ai * (int) blockDim.x;
+                const int tok = idx >> 3, ch = idx & 7;
+                const int t = m0 + tok;
+                const int64_t kk = k0 + (int64_t) ch * 8;
+                raw[ai] = make_uint4(0, 0, 0, 0);
+                if (t < a.T && kk + 8 <= K) raw[ai] = *reinterpret_cast<const uint4*>(a.act + (size_t) t * (size_t) K + (size_t) kk);
             }
-            const uint4 packed = wm_pack8(v);
-            *reinterpret_cast<uint4*>(&sA[tok][wm_swz8(tok, ch)]) = packed;
+#pragma unroll
+            for (int ai = 0; ai < ACH; ++ai) {
+                const int idx = tid + ai * (int) blockDim.x;
+                const int tok = idx >> 3, ch = idx & 7;
+                const int t = m0 + tok;
+                const int64_t kk = k0 + (int64_t) ch * 8;
+                uint4 q = raw[ai];
+                if (t < a.T && kk < K && kk + 8 > K) {
+                    uint16_t tmp[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                    const uint16_t* ar = a.act + (size_t) t * (size_t) K + (size_t) kk;
+                    for (int i = 0; i < 8 && kk + i < K; ++i) tmp[i] = ar[i];
+                    q = *reinterpret_cast<const uint4*>(tmp);
+                }
+                const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+                uint32_t hw[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const __half2 hv = __floats2half2_rn(f32_from_bf16((uint16_t) (qw[j] & 0xffffu)),
+                                                         f32_from_bf16((uint16_t) (qw[j] >> 16)));
+                    hw[j] = *reinterpret_cast<const uint32_t*>(&hv);
+                }
+                *reinterpret_cast<uint4*>(&sA[tok][wm_swz8(tok, ch)]) = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+            }
         }
         wm_stage_w<FMT>(&sW[0][0][0], m0m, K, bn0, (int) k0, tid);
         if (EPI == 1) wm_stage_w<FMT>(&sW[1][0][0], a.c.m[1], K, bn0, (int) k0, tid);
