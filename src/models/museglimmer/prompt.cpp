@@ -1,5 +1,6 @@
 // src/models/museglimmer/prompt.cpp - the prompt path of a Muse Glimmer session (prompt.hpp).
 #include "models/museglimmer/prompt.hpp"
+#include "basalt/log.hpp"
 
 #include "basalt/adapter/apply.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -17,6 +18,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -131,6 +134,12 @@ void PromptPath::free_kv_prefetch() {
 }
 
 PromptPath::~PromptPath() {
+    if (mlp_w0_) cudaFree(mlp_w0_);
+    if (mlp_w1_) cudaFree(mlp_w1_);
+    if (mlp_a0_) cudaFree(mlp_a0_);
+    if (mlp_a1_) cudaFree(mlp_a1_);
+    if (mlp_c0_) cudaFree(mlp_c0_);
+    if (mlp_c1_) cudaFree(mlp_c1_);
     for (cudaEvent_t e : {pace_[0], pace_[1]})
         if (e) cudaEventDestroy(e);
     free_kv_prefetch();
@@ -189,6 +198,20 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         }
         cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
         cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);   // the matrices' tensor scales are on the device
+    }
+    if (!m.cut().split() && (m.geo().n_embd % 128) == 0 && (m.geo().n_ff % 128) == 0) {
+        if (ensure_mlp_bufs(kChunk, m.geo().n_embd, m.geo().n_ff) && blas_) {
+            // Warm the fp16 GEMM path once at load so the first long prompt does not pay rocBLAS setup.
+            const cublasHandle_t h = (cublasHandle_t) blas_;
+            cublasSetStream(h, beside_);
+            cublasSetPointerMode(h, CUBLAS_POINTER_MODE_HOST);
+            const float one = 1.f, zero = 0.f;
+            (void) cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, 128, 1, 128, &one, mlp_w0_, CUDA_R_16F, 128,
+                                mlp_a0_, CUDA_R_16F, 128, &zero, mlp_c0_, CUDA_R_32F, 128, CUBLAS_COMPUTE_32F,
+                                CUBLAS_GEMM_DEFAULT);
+            cudaStreamSynchronize(beside_);
+            cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);
+        }
     }
     return unpark(err);
 }
@@ -299,6 +322,99 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
 
 // The base's products and scales, with gate, up and their SwiGLU in FP32 between them. The attention's rows (qp_, qg_ and att_, one
 // after the other) are free here and hold a slice's.
+bool PromptPath::ensure_mlp_bufs(int rows, int E, int F) {
+    const size_t wbytes = (size_t) std::max<size_t>((size_t) E * (size_t) F, 1) * sizeof(__half);
+    const size_t abytes = (size_t) rows * (size_t) std::max(E, F) * sizeof(__half);
+    const size_t cbytes = (size_t) rows * (size_t) F * sizeof(float);
+    auto grow = [&](void*& p, size_t& cap, size_t need, const char* what) -> bool {
+        if (p && cap >= need) return true;
+        void* np = nullptr;
+        if (cudaMalloc(&np, need) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        if (p) {
+            cudaDeviceSynchronize();
+            cudaFree(p);
+        }
+        p = np;
+        if (need > cap) cap = need;
+        (void) what;
+        return true;
+    };
+    if (!grow(mlp_w0_, mlp_wcap_, wbytes, "w0")) return false;
+    if (!grow(mlp_w1_, mlp_wcap_, wbytes, "w1")) return false;
+    if (!grow(mlp_a0_, mlp_acap_, abytes, "a0")) return false;
+    if (!grow(mlp_a1_, mlp_acap_, abytes, "a1")) return false;
+    if (!grow(mlp_c0_, mlp_ccap_, cbytes, "c0")) return false;
+    if (!grow(mlp_c1_, mlp_ccap_, cbytes, "c1")) return false;
+    return true;
+}
+
+bool PromptPath::mlp_predecoded(int l, int rows, float* y, int64_t ld_y, cudaStream_t st) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    const LayerWeights& w = m.layer(l);
+    if (!(w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob)) return false;
+    if (m.cut().split() || blas_ == nullptr) return false;
+    const int E = g.n_embd, F = g.n_ff;
+    if ((E % 128) != 0 || (F % 128) != 0) return false;
+    if (!ensure_mlp_bufs(rows, E, F)) return false;
+    const StqDenseMat& gate = dense_of(w.stq_gate);
+    const StqDenseMat& up = dense_of(w.stq_up);
+    const StqDenseMat& down = dense_of(w.stq_down);
+    __half* W0 = static_cast<__half*>(mlp_w0_);
+    __half* W1 = static_cast<__half*>(mlp_w1_);
+    __half* A0 = static_cast<__half*>(mlp_a0_);
+    __half* A1 = static_cast<__half*>(mlp_a1_);
+    float* C0 = static_cast<float*>(mlp_c0_);
+    float* C1 = static_cast<float*>(mlp_c1_);
+    static const bool mprof = std::getenv("BASALT_MLP_PROF") != nullptr;
+    auto mus = [](){ return (long long) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    auto mmark = [&](const char* tag, long long& t0){
+        if (!mprof) return;
+        cudaStreamSynchronize(st);
+        long long now = mus();
+        if (tag) { const char* nm = tag; basalt::log::info("basalt mb", "l=%d %s %.2fms", l, nm, (now - t0) / 1000.0); }
+        t0 = now;
+    };
+    if (mprof) cudaStreamSynchronize(st);
+    long long mt0 = mprof ? mus() : 0;
+    stq_prompt_decode_f16(gate, W0, st);
+    stq_prompt_decode_f16(up, W1, st);
+    mmark("decode_gateup", mt0);
+    stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
+    stq_prompt_had_f16(tmp_, gate.suh, A0, rows, E, st);
+    stq_prompt_had_f16(tmp_, up.suh, A1, rows, E, st);
+    mmark("norm_had_in", mt0);
+    const cublasHandle_t h = (cublasHandle_t) blas_;
+    cublasSetStream(h, st);
+    cublasSetPointerMode(h, CUBLAS_POINTER_MODE_HOST);
+    static const float kOne = 1.f, kZero = 0.f;
+    const float* one_dev = &kOne;
+    const float* zero_dev = &kZero;
+    auto gemm = [&](float* C, const __half* W, const __half* A, int N, int K, int ldc, const char* tag) -> bool {
+        const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, N, rows, K, one_dev, W, CUDA_R_16F, K,
+                                              A, CUDA_R_16F, K, zero_dev, C, CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F,
+                                              CUBLAS_GEMM_DEFAULT);
+        if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error(std::string("museglimmer mb: ") + tag + " " + std::to_string((int) e));
+        return true;
+    };
+    gemm(C0, W0, A0, F, E, F, "gate");
+    gemm(C1, W1, A1, F, E, F, "up");
+    mmark("gemm_gateup", mt0);
+    stq_prompt_swiglu_down_f16(C0, C1, gate.svh, up.svh, down.suh, A0, nullptr, rows, F, st);
+    mmark("swiglu_downin", mt0);
+    stq_prompt_decode_f16(down, W0, st);
+    mmark("decode_down", mt0);
+    gemm(y, W0, A0, E, F, (int) ld_y, "down");
+    cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);
+    mmark("gemm_down", mt0);
+    stq_prompt_out_had_svh(y, down.svh, rows, E, ld_y, st);
+    mmark("out_had", mt0);
+    return true;
+}
+
 void PromptPath::adapted_mlp(int l, int rows, int adapter, cudaStream_t st) {
     using adapter::Num;
     const MuseGlimmerModel& m = *m_;
@@ -421,7 +537,13 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     };
     if (use_kv_prefetch) start_prefetch(next_global(l0));
     constexpr int kSlice = 4;
+    static const bool pprof = std::getenv("BASALT_PROMPT_PROF") != nullptr;
     for (int l = l0; l < l1; ++l) {
+        const bool pp = pprof && l == 50;
+        long long pt[8] = {};
+        auto pus = [](){ return (long long) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+        auto pmark = [&](int i){ if (pp) { cudaStreamSynchronize(st); pt[i] = pus(); } };
+        pmark(0);
         if (paced && l % kSlice == 0) {
             const int i = l / kSlice;
             if (i >= 2) cudaEventSynchronize(pace_[i % 2]);
@@ -436,6 +558,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             mx::run(p, st);
         } else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
         else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        pmark(1);
         if (has(l, {At::Q, At::Gate, At::K, At::V})) {   // the projections' input again, not rounded to FP4
             stq_rms_norm_f32(x_, w.attn_norm, g.rms_eps, rows, E, tmp_, st);
             adapt(l, {{At::Q, qg_}, {At::Gate, qg_ + qd}, {At::K, qg_ + 2 * qd}, {At::V, qg_ + 2 * qd + kd}}, QG, tmp_);
@@ -486,7 +609,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                 a.stage_state_bytes = fp4d::act_bytes(kChunk, F);
             }
         }
+        pmark(2);
         attn_prompt(a, rows, st);
+        pmark(3);
         if (used_prefetch) start_prefetch(next_global(l + 1));
         if (mx8) {
             mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
@@ -499,6 +624,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
             fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, out, E, false, st);
         }
+        pmark(4);
         if (has(l, {At::O})) adapt(l, {{At::O, out}}, E, att_);
         add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st);
         if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
@@ -512,8 +638,21 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             dn.dst = mlp_, dn.ld_dst = E;
             mx::run(dn, st);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
-            stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
-                                g.rms_eps, mlp_, E, rows, stq_, st);
+            static const bool mlp_old = std::getenv("BASALT_MLP_OLD") != nullptr;
+            bool done = false;
+            if (!mlp_old && rows >= 384) done = mlp_predecoded(l, rows, mlp_, E, st);
+            if (!done) {
+                static const bool mprof2 = std::getenv("BASALT_MLP_PROF") != nullptr;
+                long long ot0 = 0;
+                if (mprof2) { cudaStreamSynchronize(st); ot0 = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+                stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
+                                    g.rms_eps, mlp_, E, rows, stq_, st);
+                if (mprof2) {
+                    cudaStreamSynchronize(st);
+                    const long long now = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                    basalt::log::info("basalt mb", "l=%d old_mlp %.2fms", l, (now - ot0) / 1000.0);
+                }
+            }
         } else if (has(l, {At::MlpGate, At::MlpUp, At::Down})) {
             adapted_mlp(l, rows, adapter, st);
         } else if (!w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob) {
@@ -523,6 +662,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         } else {
             throw std::runtime_error("museglimmer prompt: mixed STQ and NVFP4 within one layer's MLP is not supported");
         }
+        pmark(5);
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
         const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
@@ -530,6 +670,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         ffn_end(fe, rows, E, st);
         if (has(l, {At::Stream})) adapt(l, {{At::Stream, x_}}, E, x_);
         if (l + 1 < g.n_layers && !next_stq) attn_input(l + 1);
+        pmark(6);
+        if (pp) basalt::log::info("basalt mb", "p20 rows=%d qkv=%.2f attnprep=%.2f attn=%.2f o=%.2f mlp=%.2f rest=%.2f ms", rows,
+            (pt[1]-pt[0])/1000.0, (pt[2]-pt[1])/1000.0, (pt[3]-pt[2])/1000.0, (pt[4]-pt[3])/1000.0, (pt[5]-pt[4])/1000.0, (pt[6]-pt[5])/1000.0);
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);

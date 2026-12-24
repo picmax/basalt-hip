@@ -90,6 +90,8 @@ public:
 private:
     /// Layer l's MLP of the rows in x_ into mlp_ with an adapter's steps on it, a slice of rows at a time.
     void adapted_mlp(int l, int rows, int adapter, cudaStream_t st);
+    bool mlp_predecoded(int l, int rows, float* y, int64_t ld_y, cudaStream_t st);
+    bool ensure_mlp_bufs(int rows, int E, int F);
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
     void project_tap(int j, int rows, float* sum, cudaStream_t st);
     void* saved_tap(int j) const;
@@ -139,6 +141,9 @@ private:
     cudaEvent_t kv_ready_ = nullptr, kv_done_ = nullptr;
     uint8_t *kv_k_ = nullptr, *kv_v_ = nullptr;
     size_t kv_cap_ = 0;
+    // HIP predecoded-MLP scratch (row-major fp16 weights, transformed activations, f32 intermediates)
+    void *mlp_w0_ = nullptr, *mlp_w1_ = nullptr, *mlp_a0_ = nullptr, *mlp_a1_ = nullptr, *mlp_c0_ = nullptr, *mlp_c1_ = nullptr;
+    size_t mlp_wcap_ = 0, mlp_acap_ = 0, mlp_ccap_ = 0;
 };
 
 }  // namespace basalt::models::museglimmer

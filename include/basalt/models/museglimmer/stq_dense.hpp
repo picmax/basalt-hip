@@ -116,4 +116,17 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
                          const float* norm_w, float eps, float* y, int64_t ld_y, int M, const StqPromptScratch& sc,
                          void* stream);
 
+// ---- Predecoded MLP building blocks (HIP: row-major fp16 trellis decode + Hadamard transforms for hipblas) -----------
+/// Decodes a STQ trellis matrix into row-major fp16 [rows][K] (no Hadamard; the prompt kernels' hadamard on the
+/// activation and output sides stays around the GEMM).
+void stq_prompt_decode_f16(const StqDenseMat& m, void* out, void* stream);
+/// out[t][k] = fwht128(x[t][k] * suh[k]) as fp16.
+void stq_prompt_had_f16(const float* x, const uint16_t* suh, void* out, int M, int K, void* stream);
+/// SwiGLU with output Hadamard+svh already applied by the caller's fused path: here ug/uu are raw GEMM outputs,
+/// applies fwht128*svh on each, silu(g)*u, then fwht128(h*down_suh) -> fp16 down input.
+void stq_prompt_swiglu_down_f16(const float* ug, const float* uu, const uint16_t* svhg, const uint16_t* svhu,
+                                const uint16_t* down_suh, void* out_down, float* y_f32, int M, int F, void* stream);
+/// y = fwht128(y) * svh in place, rows [M][N] stride ld_y.
+void stq_prompt_out_had_svh(float* y, const uint16_t* svh, int M, int N, int64_t ld_y, void* stream);
+
 }  // namespace basalt::models::museglimmer

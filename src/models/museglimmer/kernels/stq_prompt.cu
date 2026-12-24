@@ -808,4 +808,145 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
     check_cuda("stq_prompt_norm_down_out");
 }
 
+
+// ---- Predecoded MLP helpers: trellis -> row-major fp16 weights + Hadamard-transformed fp16 activations ----------------
+namespace {
+
+template <class Policy>
+__global__ void __launch_bounds__(256) stq_decode_f16_kernel(PromptGemmArgs a, __half* out) {
+    using LW = typename Policy::LW;
+    __shared__ __align__(16) uint16_t sh[16][136];
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int kt_n = a.K / 16;
+    const int kb_n = a.K / 128;
+    const int kb = (int) blockIdx.x % kb_n, rb = (int) blockIdx.x / kb_n;
+    const int row0 = rb * 16;
+    const int kt = kb * 8 + warp;
+    const int n = a.n, W32 = n >> 1;
+    const LW lw = Policy::make(lane, n);
+    const int pb = row0 / 32, band = (row0 % 32) / 16;
+    const uint32_t* bp = a.w0 + (((size_t) pb * (size_t) kt_n + (size_t) kt) * (size_t) n) +
+                          (size_t) band * (size_t) W32;
+    uint32_t ww[LW::NW];
+#pragma unroll
+    for (int j = 0; j < LW::NW; ++j) ww[j] = bp[lw.idx[j]];
+    uint32_t af[4];
+    Policy::frag(lw, ww, a, af);
+    const int g = lane >> 2, t = lane & 3;
+    const int c0 = warp * 16 + 2 * t;
+    *reinterpret_cast<uint32_t*>(&sh[g][c0]) = af[0];
+    *reinterpret_cast<uint32_t*>(&sh[g][c0 + 8]) = af[2];
+    *reinterpret_cast<uint32_t*>(&sh[g + 8][c0]) = af[1];
+    *reinterpret_cast<uint32_t*>(&sh[g + 8][c0 + 8]) = af[3];
+    __syncthreads();
+    const int row = tid >> 4, seg = tid & 15;
+    const int off = seg * 8;
+    const uint4 v = *reinterpret_cast<const uint4*>(&sh[row][off]);
+    *reinterpret_cast<uint4*>(out + (size_t) (row0 + row) * (size_t) a.K + (size_t) kb * 128u + (size_t) off) = v;
+}
+__global__ void __launch_bounds__(128) stq_prompt_had_f16_kernel(const float* x, const uint16_t* suh, __half* out,
+                                                                   int M, int K) {
+    __shared__ float sm[kHad];
+    const int i = (int) threadIdx.x, b = (int) blockIdx.x, t = (int) blockIdx.y;
+    if (t >= M) return;
+    const size_t idx = (size_t) t * (size_t) K + (size_t) b * kHad + (size_t) i;
+    const float sv = __half2float(__ushort_as_half(suh[b * kHad + i]));
+    float v = fwht128(x[idx] * sv, sm, i);
+    out[idx] = __float2half_rn(v);
+}
+
+__global__ void __launch_bounds__(128) stq_prompt_swiglu_down_f16_kernel(
+    const float* ug, const float* uu, const uint16_t* svhg, const uint16_t* svhu, const uint16_t* down_suh,
+    __half* out_down, float* y_f32, int M, int F) {
+    __shared__ float sm[kHad];
+    const int i = (int) threadIdx.x, b = (int) blockIdx.x, t = (int) blockIdx.y;
+    if (t >= M) return;
+    const size_t idx = (size_t) t * (size_t) F + (size_t) b * kHad + (size_t) i;
+    float g = fwht128(ug[idx], sm, i) * __half2float(__ushort_as_half(svhg[b * kHad + i]));
+    float u = fwht128(uu[idx], sm, i) * __half2float(__ushort_as_half(svhu[b * kHad + i]));
+    const float h = (g / (1.0f + expf(-g))) * u;
+    if (y_f32) y_f32[idx] = h;
+    const float d = fwht128(h * __half2float(__ushort_as_half(down_suh[b * kHad + i])), sm, i);
+    out_down[idx] = __float2half_rn(d);
+}
+
+__global__ void __launch_bounds__(128) stq_prompt_out_had_svh_kernel(float* y, const uint16_t* svh, int M, int N,
+                                                                      int64_t ld_y) {
+    __shared__ float sm[kHad];
+    const int i = (int) threadIdx.x, b = (int) blockIdx.x, t = (int) blockIdx.y;
+    if (t >= M) return;
+    float* p = y + (size_t) t * (size_t) ld_y + (size_t) b * kHad + (size_t) i;
+    *p = fwht128(*p, sm, i) * __half2float(__ushort_as_half(svh[b * kHad + i]));
+}
+
+}  // namespace
+
+void stq_prompt_decode_f16(const StqDenseMat& m, void* out, void* stream) {
+    if (m.rows <= 0 || m.K <= 0) return;
+    if ((m.rows % 128) != 0 || (m.K % 128) != 0)
+        throw std::invalid_argument("stq_prompt_decode_f16: rows/K not multiple of 128");
+    const PairRow pr = pair_row(m.rate_n);
+    PromptGemmArgs a{};
+    a.w0 = reinterpret_cast<const uint32_t*>(m.trellis);
+    a.K = (int) m.K;
+    a.strip_rows = (int) m.rows;
+    a.n = m.rate_n;
+    a.mult = pr.mult;
+    a.mask0 = pr.mask0;
+    a.mask1 = pair_mask1_rot3(pr);
+    const unsigned g = (unsigned) ((m.rows / 16) * (m.K / 128));
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    auto go = [&](auto tag) {
+        using P = decltype(tag);
+        stq_decode_f16_kernel<P><<<g, 256, 0, st>>>(a, reinterpret_cast<__half*>(out));
+    };
+    switch (m.rate_n) {
+        case 40: go(StaticPromptPolicy<40>{}); break;
+        case 42: go(StaticPromptPolicy<42>{}); break;
+        case 44: go(StaticPromptPolicy<44>{}); break;
+        case 46: go(StaticPromptPolicy<46>{}); break;
+        case 48: go(StaticPromptPolicy<48>{}); break;
+        case 50: go(StaticPromptPolicy<50>{}); break;
+        case 52: go(StaticPromptPolicy<52>{}); break;
+        case 54: go(StaticPromptPolicy<54>{}); break;
+        case 56: go(StaticPromptPolicy<56>{}); break;
+        case 58: go(StaticPromptPolicy<58>{}); break;
+        case 60: go(StaticPromptPolicy<60>{}); break;
+        case 62: go(StaticPromptPolicy<62>{}); break;
+        case 64: go(StaticPromptPolicy<64>{}); break;
+        default:
+            if (m.rate_n <= 42) go(DynPromptPolicy<1>{});
+            else go(DynPromptPolicy<2>{});
+            break;
+    }
+    check_cuda("stq_prompt_decode_f16");
+}
+
+void stq_prompt_had_f16(const float* x, const uint16_t* suh, void* out, int M, int K, void* stream) {
+    if (M <= 0 || K <= 0) return;
+    if ((K % 128) != 0) throw std::invalid_argument("stq_prompt_had_f16: K not multiple of 128");
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    stq_prompt_had_f16_kernel<<<dim3((unsigned) (K / 128), (unsigned) M), 128, 0, st>>>(
+        x, suh, reinterpret_cast<__half*>(out), M, K);
+    check_cuda("stq_prompt_had_f16");
+}
+
+void stq_prompt_swiglu_down_f16(const float* ug, const float* uu, const uint16_t* svhg, const uint16_t* svhu,
+                                const uint16_t* down_suh, void* out_down, float* y_f32, int M, int F, void* stream) {
+    if (M <= 0 || F <= 0) return;
+    if ((F % 128) != 0) throw std::invalid_argument("stq_prompt_swiglu_down_f16: F not multiple of 128");
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    stq_prompt_swiglu_down_f16_kernel<<<dim3((unsigned) (F / 128), (unsigned) M), 128, 0, st>>>(
+        ug, uu, svhg, svhu, down_suh, reinterpret_cast<__half*>(out_down), y_f32, M, F);
+    check_cuda("stq_prompt_swiglu_down_f16");
+}
+
+void stq_prompt_out_had_svh(float* y, const uint16_t* svh, int M, int N, int64_t ld_y, void* stream) {
+    if (M <= 0 || N <= 0) return;
+    if ((N % 128) != 0) throw std::invalid_argument("stq_prompt_out_had_svh: N not multiple of 128");
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    stq_prompt_out_had_svh_kernel<<<dim3((unsigned) (N / 128), (unsigned) M), 128, 0, st>>>(y, svh, M, N, ld_y);
+    check_cuda("stq_prompt_out_had_svh");
+}
+
 }  // namespace basalt::models::museglimmer
