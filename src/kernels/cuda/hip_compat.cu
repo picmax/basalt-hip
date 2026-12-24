@@ -424,6 +424,11 @@ __device__ __forceinline__ void warp_row_mat(const HipWgemmArgs& a, int mi, int 
     const int64_t K = a.c.K;
     const int lane = threadIdx.x & 31;
     float acc[8];
+    if (r >= m.rows) {
+#pragma unroll
+        for (int b = 0; b < 8; ++b) out[b] = 0.f;
+        return;
+    }
 #pragma unroll
     for (int b = 0; b < 8; ++b) acc[b] = 0.f;
     if (FMT == 2) {   // NVFP4 planes: 16 values a group (8 code bytes + 1 E4M3 scale)
@@ -528,36 +533,38 @@ __global__ void __launch_bounds__(256) wgemm_warp_kernel(HipWgemmArgs a) {
     const int rows0 = (int) a.c.m[0].rows;
     if (r >= rows0) return;
     const wgemm::Call& c = a.c;
+    const int nmat = c.n > 0 ? c.n : 1;
     for (int t0 = 0; t0 < a.T; t0 += 8) {
         const int Tg = min(8, a.T - t0);
-        float res0[8];
-        warp_row_mat<FMT>(a, 0, r, t0, Tg, res0);
+        float res[3][8];
+        for (int mi = 0; mi < nmat && mi < 3; ++mi) warp_row_mat<FMT>(a, mi, r, t0, Tg, res[mi]);
         if (c.epi == wgemm::Epilogue::SwiGLU) {
-            float res1[8];
-            warp_row_mat<FMT>(a, 1, r, t0, Tg, res1);
             if (lane == 0) {
                 const float s0 = c.m[0].scale ? *c.m[0].scale : 1.f;
                 const float s1 = c.m[1].scale ? *c.m[1].scale : 1.f;
                 for (int b = 0; b < Tg; ++b) {
                     const int t = t0 + b;
-                    const float g = res0[b] * s0, u = res1[b] * s1;
+                    const float g = res[0][b] * s0, u = res[1][b] * s1;
                     const float h = silu_f(g) * u;
                     if (c.m[0].y) c.m[0].y[(size_t) t * c.m[0].ld_y + r] = h;
                     if (c.act_out) static_cast<uint16_t*>(c.act_out)[(size_t) t * rows0 + r] = bf16_from_f32(h);
                 }
             }
         } else if (lane == 0) {
-            const wgemm::Matrix& m = c.m[0];
-            for (int b = 0; b < Tg; ++b) {
-                const int t = t0 + b;
-                const float s = m.row_scales ? m.row_scales[r] : (m.scale ? *m.scale : 1.f);
-                if (c.epi == wgemm::Epilogue::Add) {
-                    m.y[(size_t) t * m.ld_y + r] += res0[b] * s;
-                } else if (c.epi == wgemm::Epilogue::AddBf16) {
-                    m.y16[(size_t) t * m.ld_y + r] =
-                        bf16_from_f32(f32_from_bf16(m.y16[(size_t) t * m.ld_y + r]) + res0[b] * s);
-                } else if (m.y) {
-                    m.y[(size_t) t * m.ld_y + r] = res0[b] * s;
+            for (int mi = 0; mi < nmat && mi < 3; ++mi) {
+                const wgemm::Matrix& m = c.m[mi];
+                if ((!m.y && !m.y16) || r >= m.rows) continue;
+                for (int b = 0; b < Tg; ++b) {
+                    const int t = t0 + b;
+                    const float s = m.row_scales ? m.row_scales[r] : (m.scale ? *m.scale : 1.f);
+                    if (c.epi == wgemm::Epilogue::Add) {
+                        if (m.y) m.y[(size_t) t * m.ld_y + r] += res[mi][b] * s;
+                    } else if (c.epi == wgemm::Epilogue::AddBf16) {
+                        if (m.y16) m.y16[(size_t) t * m.ld_y + r] =
+                            bf16_from_f32(f32_from_bf16(m.y16[(size_t) t * m.ld_y + r]) + res[mi][b] * s);
+                    } else if (m.y) {
+                        m.y[(size_t) t * m.ld_y + r] = res[mi][b] * s;
+                    }
                 }
             }
         }
