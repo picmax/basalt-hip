@@ -406,10 +406,11 @@ __device__ __forceinline__ int hp_swz8(int row, int chunk) { return (chunk ^ (ro
 // Weights are decoded from the STQ PAIR1 trellis by the Policy fragment (NVIDIA m16k16 fragment layout) and written
 // into an XOR-swizzled row-major shared tile in native WMMA operand layout (lane l: row l&15, 8 consecutive k halves).
 // Activations come from hi_in's mma-order blocks (frag_pos permutation) and are un-permuted while staging.
-template<class Policy>
-__global__ void __launch_bounds__(256, 2) stq_prompt_gemm_hip_kernel(PromptGemmArgs a) {
+template<class Policy, int BM>
+__global__ void __launch_bounds__(BM == 128 ? 512 : 256) stq_prompt_gemm_hip_kernel(PromptGemmArgs a) {
     using LW = typename Policy::LW;
-    constexpr int BM = 64, BN = 64, BK = 64;
+    constexpr int BN = 64, BK = 64;
+    constexpr int WQ = BM == 128 ? 1 : 2;
     __shared__ __align__(16) uint16_t sA[BM][BK];
     __shared__ __align__(16) uint16_t sW[BN][BK];
 
@@ -436,7 +437,7 @@ __global__ void __launch_bounds__(256, 2) stq_prompt_gemm_hip_kernel(PromptGemmA
 
     struct StageReg {
         uint4 act[2];         // 0 = first 8 stored halves, 1 = second 8
-        uint32_t ww[2][4];    // [tile q][word]
+        uint32_t ww[WQ][4];   // [tile q][word]
     };
     auto fetch_stage = [&](int st, StageReg& r) {
         {
@@ -451,8 +452,8 @@ __global__ void __launch_bounds__(256, 2) stq_prompt_gemm_hip_kernel(PromptGemmA
             r.act[1] = B;
         }
 #pragma unroll
-        for (int q = 0; q < 2; ++q) {
-            const int tile = warp * 2 + q;
+        for (int q = 0; q < WQ; ++q) {
+            const int tile = warp * WQ + q;
             const int band_local = tile >> 2;
             const int kt_local = tile & 3;
             const int kt_global = st * 4 + kt_local;
@@ -481,8 +482,8 @@ __global__ void __launch_bounds__(256, 2) stq_prompt_gemm_hip_kernel(PromptGemmA
             *reinterpret_cast<uint4*>(&sA[rr][hp_swz8(rr, 2 * part + 1)]) = make_uint4(A.y, A.w, B.y, B.w);
         }
 #pragma unroll
-        for (int q = 0; q < 2; ++q) {
-            const int tile = warp * 2 + q;
+        for (int q = 0; q < WQ; ++q) {
+            const int tile = warp * WQ + q;
             const int band_local = tile >> 2;
             const int kt_local = tile & 3;
             uint32_t wv[LW::NW], af[4];
@@ -605,24 +606,31 @@ void launch_prompt_gemm_t(const PromptGemmArgs& a, cudaStream_t st) {
 #if defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__)
     static const bool use_old = std::getenv("BASALT_STQ_OLD") != nullptr;
     if (!use_old) {
-        const dim3 blk_hip(256);
+        const bool wide = a.M >= 384;
+        const unsigned wm = wide ? 128u : 64u;
+        const dim3 grd_hip(grd.x, (unsigned) ((a.M + wm - 1) / wm));
+        auto run = [&](auto policy_tag) {
+            using P = decltype(policy_tag);
+            if (wide) bk::launch_pdl(stq_prompt_gemm_hip_kernel<P, 128>, grd_hip, dim3(512), 0, st, a);
+            else bk::launch_pdl(stq_prompt_gemm_hip_kernel<P, 64>, grd_hip, dim3(256), 0, st, a);
+        };
         switch (a.n) {
-            case 40: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<40>>, grd, blk_hip, 0, st, a); break;
-            case 42: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<42>>, grd, blk_hip, 0, st, a); break;
-            case 44: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<44>>, grd, blk_hip, 0, st, a); break;
-            case 46: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<46>>, grd, blk_hip, 0, st, a); break;
-            case 48: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<48>>, grd, blk_hip, 0, st, a); break;
-            case 50: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<50>>, grd, blk_hip, 0, st, a); break;
-            case 52: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<52>>, grd, blk_hip, 0, st, a); break;
-            case 54: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<54>>, grd, blk_hip, 0, st, a); break;
-            case 56: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<56>>, grd, blk_hip, 0, st, a); break;
-            case 58: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<58>>, grd, blk_hip, 0, st, a); break;
-            case 60: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<60>>, grd, blk_hip, 0, st, a); break;
-            case 62: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<62>>, grd, blk_hip, 0, st, a); break;
-            case 64: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<64>>, grd, blk_hip, 0, st, a); break;
+            case 40: run(StaticPromptPolicy<40>{}); break;
+            case 42: run(StaticPromptPolicy<42>{}); break;
+            case 44: run(StaticPromptPolicy<44>{}); break;
+            case 46: run(StaticPromptPolicy<46>{}); break;
+            case 48: run(StaticPromptPolicy<48>{}); break;
+            case 50: run(StaticPromptPolicy<50>{}); break;
+            case 52: run(StaticPromptPolicy<52>{}); break;
+            case 54: run(StaticPromptPolicy<54>{}); break;
+            case 56: run(StaticPromptPolicy<56>{}); break;
+            case 58: run(StaticPromptPolicy<58>{}); break;
+            case 60: run(StaticPromptPolicy<60>{}); break;
+            case 62: run(StaticPromptPolicy<62>{}); break;
+            case 64: run(StaticPromptPolicy<64>{}); break;
             default:
-                if (a.n <= 42) bk::launch_pdl(stq_prompt_gemm_hip_kernel<DynPromptPolicy<1>>, grd, blk_hip, 0, st, a);
-                else bk::launch_pdl(stq_prompt_gemm_hip_kernel<DynPromptPolicy<2>>, grd, blk_hip, 0, st, a);
+                if (a.n <= 42) run(DynPromptPolicy<1>{});
+                else run(DynPromptPolicy<2>{});
                 break;
         }
         check_cuda("stq_prompt_gemm_hip");
