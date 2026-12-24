@@ -50,13 +50,25 @@ __host__ __device__ constexpr uint32_t pair_mask1_rot3(const PairRow& p) {
     return p.rot == 19 ? ((p.mask1 >> 16) | (p.mask1 << 16)) : p.mask1;
 }
 __host__ __device__ constexpr int pair_step_end(int n, int t) { return ((t + 1) * n) >> 4; }
+// Max number of contiguous bitstream words a native-WMMA lane must load to cover its four source-lane windows.
+__host__ __device__ constexpr int pair_native_span(int n) {
+    constexpr int kSpan[21] = {3, 4, 4, 4, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 4, 5, 5, 5, 5, 5, 5};
+    return kSpan[(n - 24) / 2];
+}
 
 __device__ __forceinline__ uint32_t pair_bits_rot3(uint32_t cw, uint32_t mult, uint32_t mask0, uint32_t mask1_rot3) {
     const uint32_t product = cw * mult;
     const uint32_t h0 = product & mask0;
     const uint32_t h1 = __funnelshift_l(product, product, 3) & mask1_rot3;
+#if defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__)
+    // gfx12 V_PERM_B32 selects bytes from the 64-bit {h0,h1} pair in one instruction each (controls are the
+    // byte-select encodings of __byte_perm 0x5410 / 0x7632 with S0 as the high source).
+    const uint32_t lo = __builtin_amdgcn_perm(h0, h1, 0x01000504u);
+    const uint32_t hi = __builtin_amdgcn_perm(h0, h1, 0x03020706u);
+#else
     const uint32_t lo = __byte_perm(h0, h1, 0x5410);
     const uint32_t hi = __byte_perm(h0, h1, 0x7632);
+#endif
     const __half2 sum = __hadd2(*(const __half2*) &lo, *(const __half2*) &hi);
     const __half2 scale = __halves2half2(__ushort_as_half(0x6c00u), __ushort_as_half(0x6c00u));
     const __half2 w = __hmul2(sum, scale);
@@ -173,6 +185,26 @@ struct StaticPairWin {
         a[2] = pair_bits_rot3(st3, p.mult, p.mask0, m1);
         a[3] = pair_bits_rot3(st7, p.mult, p.mask0, m1);
     }
+    // Direct native-WMMA-window accessor: returns the two source words, funnel shift and 16-bit state offset
+    // that produce fragment category `cat` (0:r0 K0-7, 1:r0+8 K0-7, 2:r0 K8-15, 3:r0+8 K8-15) for a lane holding
+    // the bit-window of source lane s. Lets a warp decode directly into native gfx12 B-operand registers.
+    __device__ __forceinline__ void native_window(int cat, int& i0, int& i1, int& shv, int& off) const {
+        if constexpr (kind == 1) {
+            i0 = idx[0];
+            i1 = idx[1];
+            shv = sh[0];
+            off = cat == 0 ? (pair_step_end(N, 7) - pair_step_end(N, 1))
+                           : (cat == 1 ? (pair_step_end(N, 7) - pair_step_end(N, 5))
+                                       : (cat == 2 ? (pair_step_end(N, 7) - pair_step_end(N, 3)) : 0));
+        } else {
+            const int pick = cat & 1;
+            i0 = idx[2 * pick];
+            i1 = idx[2 * pick + 1];
+            shv = sh[pick];
+            off = cat == 0 ? (pair_step_end(N, 3) - pair_step_end(N, 1))
+                           : (cat == 1 ? (pair_step_end(N, 7) - pair_step_end(N, 5)) : 0);
+        }
+    }
 };
 
 // Runtime PAIR1 bit-window extractor covering all 21 even rates: KIND = 1 for n <= 42, KIND = 2 for n >= 44.
@@ -224,6 +256,20 @@ struct DynPairWin {
             a[1] = pair_bits_rot3((v1 >> d[1]) & 0xffffu, mult, mask0, mask1);
             a[2] = pair_bits_rot3(v0 & 0xffffu, mult, mask0, mask1);
             a[3] = pair_bits_rot3(v1 & 0xffffu, mult, mask0, mask1);
+        }
+    }
+    __device__ __forceinline__ void native_window(int cat, int& i0, int& i1, int& shv, int& off) const {
+        if constexpr (KIND == 1) {
+            i0 = idx[0];
+            i1 = idx[1];
+            shv = sh[0];
+            off = cat == 0 ? (int) d[0] : (cat == 1 ? (int) d[2] : (cat == 2 ? (int) d[1] : 0));
+        } else {
+            const int pick = cat & 1;
+            i0 = idx[2 * pick];
+            i1 = idx[2 * pick + 1];
+            shv = sh[pick];
+            off = cat == 0 ? (int) d[0] : (cat == 1 ? (int) d[1] : 0);
         }
     }
 };

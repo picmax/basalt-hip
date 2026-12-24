@@ -1,6 +1,9 @@
 // src/models/museglimmer/session_forward.cpp - a Muse Glimmer session's forward: a call's staging, the window's graph, the
 // layers' body and the draw.
 #include "models/museglimmer/session_internal.hpp"
+#include "basalt/log.hpp"
+#include <chrono>
+#include <cstdlib>
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -262,7 +265,13 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             cudaEventRecord(x.kv_copy_done[0], x.kv_copy);
         }
     }
+    static const bool fprof = std::getenv("BASALT_FWD_PROF") != nullptr;
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
+        const bool fp = fprof && (l == 50 || l == 51);
+        auto fus = [](){ return (long long) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+        long long ft[8] = {};
+        auto fmark = [&](int i){ if (fp) { cudaStreamSynchronize(st); ft[i] = fus(); } };
+        fmark(0);
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
         if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
@@ -278,7 +287,9 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         p.kv = kv_segs(l);
         p.tree = tree_pos;
         p.warm_keys = (m_.kv_host_vmm() && s.window == 0) ? 0 : kWarmKeys;
+        fmark(1);
         attn_prep(p, rows, st);
+        fmark(2);
         int used_buf = -1;
         if (m_.kv_host_vmm() && s.window == 0) {
             if (async_stage) {
@@ -318,10 +329,12 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             a.stq_T = rows;
         }
         attn_rows(a, qd, rows, st);
+        fmark(3);
         if (used_buf >= 0) cudaEventRecord(x.kv_copy_ready[used_buf], st);
         if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
         adapt(x, l, {{At::O, x.tmp}}, E, x.act, rows, st);
+        fmark(4);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
@@ -354,6 +367,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
             else product(x, w.down, x.mlp, E, rows, x.act_h, st);
         }
+        fmark(5);
         adapt(x, l, {{At::Down, x.mlp}}, E, x.act_h, rows, st);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
@@ -362,6 +376,9 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         } else {
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
         }
+        fmark(6);
+        if (fp) basalt::log::info("basalt fprof", "l=%d rows=%d qkv=%.2f prep=%.2f attn=%.2f o=%.2f mlp=%.2f rest=%.2f ms", l, rows,
+            (ft[1]-ft[0])/1000.0,(ft[2]-ft[1])/1000.0,(ft[3]-ft[2])/1000.0,(ft[4]-ft[3])/1000.0,(ft[5]-ft[4])/1000.0,(ft[6]-ft[5])/1000.0);
         ffn_end(fe, rows, E, st);
         if (touched(l, At::Stream)) {   // the residual itself moves, so what ffn_end made of it is made again
             const adapter::Step on{place_of(l, At::Stream), x.x, E};

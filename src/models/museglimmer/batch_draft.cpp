@@ -6,6 +6,9 @@
 // window (tree_window).
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/session_internal.hpp"
+#include "basalt/log.hpp"
+#include <chrono>
+#include <cstdlib>
 
 namespace basalt::models::museglimmer {
 
@@ -91,12 +94,18 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         const int Rh = limit - base;
         {
             bk::PdlScope pdl(true, true);
+            static const bool dprof = std::getenv("BASALT_DRAFT_PROF") != nullptr;
+            auto dm = [](){ return (long long) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+            auto dmk = [&](long long& t0, const char* tag){ if (!dprof) return; cudaStreamSynchronize(s); long long n = dm(); basalt::log::info("basalt drprof", "%s %.2fms", tag, (n-t0)/1000.0); t0=n; };
+            long long dt0 = dprof ? dm() : 0;
             embed_tokens(m_, d.tok, R, d.x, s, false);
+            dmk(dt0, "embed");
             spec::dflash2::Scratch<float> sc;
             sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
             sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = d.bpos;
             DraftOps ops{w, g_, d.act, d.xn, sh.ws, s, d.act_h};
             spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
+            dmk(dt0, "block_layers");
             // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
             const float* rows = d.x + E;
             if (S > 1) {
@@ -109,9 +118,11 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             }
             auto* packed = static_cast<uint16_t*>(combine ? d.dact : d.act);
             wg::norm_pack(rows, w.norm, dg.eps, E, limit - start, packed + (size_t) (start - base) * E, nullptr, s);
+            dmk(dt0, "norm_pack");
             if (combine && end < act.size()) continue;
             const Mat& hm = m_.head();
             product(sh, hm, sh.hraw, hm.rows, Rh, packed, s);
+            dmk(dt0, "head_product");
             // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
             // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
             // the selector's walk weighs the logprobs' spread: the plain rows accept about a third more drafts); the
@@ -121,6 +132,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             cs.K = E;
             cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
             wg::gemm(cs, packed, Rh, sh.ws, s);
+            dmk(dt0, "selector_gemm");
         }
         for (size_t a = combine ? 0 : a0; a < end; ++a) {
             const Block& b = act[a];

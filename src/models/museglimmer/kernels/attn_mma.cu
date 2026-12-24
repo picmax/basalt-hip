@@ -48,6 +48,8 @@ void check(const char* what) {
         throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
 }
 
+using f16x8_t = _Float16 __attribute__((ext_vector_type(8)));
+using f32x8_t = float __attribute__((ext_vector_type(8)));
 constexpr int kDecKeys = 16;               // keys a tile
 constexpr int kDecRows4 = 4;               // small multi-row group
 constexpr int kDecRows8 = 8;               // wide multi-row group (8 warps = 256 threads)
@@ -210,7 +212,11 @@ __global__ void __launch_bounds__(RG * 32, 1) attn_mma_kernel(MmaArgs a, int row
     const int t0 = kmin / kKeys, t1 = kmax / kKeys;
     // the queries as A fragments: 8 steps of 16 dims, as two fp16 terms (the rounding and what it leaves), so the scores
     // keep the fp32 queries' precision
+    constexpr bool kNativeQK = (KF == (int) KvType::I8 || KF == (int) KvType::F8) || (KF != (int) KvType::N4 && !R::kFrag);
     unsigned qf[KS][4], ql[KS][4];
+    uint4 qn[kNativeQK ? KS : 1];
+    uint4 qn2[kNativeQK ? KS : 1];
+    __shared__ float sScore[kNativeQK ? RG : 1][16][17];
 
     constexpr bool kDirect = KF == (int) KvType::F16;
     const int32_t* tt_single = (RG == 1 && a.tree) ? a.tree + (size_t) r0 * kTreeSlots : nullptr;
@@ -380,6 +386,62 @@ __global__ void __launch_bounds__(RG * 32, 1) attn_mma_kernel(MmaArgs a, int row
     // the tile's scores (keys at Kt) into s, then (soft_pv) the online softmax and its values (at Vt) into o;
     // when kRawFrag is true, Kt and Vt both point at a kRawF-padded raw stage read through conv2.
     const auto qk = [&]<bool kRawFrag>(const __half* Kt, float (&s)[kKeys / 8][4]) {
+        if constexpr (kNativeQK) {
+            const int l16 = lane & 15, hk = lane >> 4;
+            f32x8_t sc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int ks = 0; ks < KS; ++ks) {
+                uint4 kk;
+                if constexpr (!kRawFrag) {
+                    kk = *reinterpret_cast<const uint4*>(&Kt[(size_t) l16 * C::kLd + ks * 16 + hk * 8]);
+                } else {
+                    const uint8_t* raw = reinterpret_cast<const uint8_t*>(Kt);
+                    const int d0 = ks * 16 + hk * 8;
+                    if constexpr (KF == (int) KvType::F8) {
+                        const uint2 w2 = *reinterpret_cast<const uint2*>(raw + l16 * C::kRowF + d0);
+                        const __half2 a0 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x & 0xffffu), __NV_E4M3));
+                        const __half2 a1 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x >> 16), __NV_E4M3));
+                        const __half2 a2 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y & 0xffffu), __NV_E4M3));
+                        const __half2 a3 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y >> 16), __NV_E4M3));
+                        kk = make_uint4(*reinterpret_cast<const unsigned*>(&a0), *reinterpret_cast<const unsigned*>(&a1),
+                                        *reinterpret_cast<const unsigned*>(&a2), *reinterpret_cast<const unsigned*>(&a3));
+                    } else {
+                        const uint2 w2 = *reinterpret_cast<const uint2*>(raw + l16 * C::kRowF + d0);
+                        const __half sc0 = reinterpret_cast<const __half*>(raw + C::kRawCodesF)[l16 * (HD / kKvGroup) + d0 / kKvGroup];
+                        const __half2 sc2 = __half2(sc0, sc0), bias = __half2(__ushort_as_half(0x6480), __ushort_as_half(0x6480));
+                        const unsigned u0 = w2.x ^ 0x80808080u, u1 = w2.y ^ 0x80808080u;
+                        unsigned q[4];
+                        q[0] = __byte_perm(u0, 0x64646464u, 0x5140);
+                        q[1] = __byte_perm(u0, 0x64646464u, 0x7362);
+                        q[2] = __byte_perm(u1, 0x64646464u, 0x5140);
+                        q[3] = __byte_perm(u1, 0x64646464u, 0x7362);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const __half2 v = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&q[j]), bias), sc2);
+                            q[j] = *reinterpret_cast<const unsigned*>(&v);
+                        }
+                        kk = make_uint4(q[0], q[1], q[2], q[3]);
+                    }
+                }
+                const f16x8_t kf = *reinterpret_cast<const f16x8_t*>(&kk);
+                const f16x8_t qv = *reinterpret_cast<const f16x8_t*>(&qn[ks]);
+                const f16x8_t qv2 = *reinterpret_cast<const f16x8_t*>(&qn2[ks]);
+                sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qv, kf, sc);
+                sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(qv2, kf, sc);
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) sScore[rg][hk * 8 + j][l16] = sc[j];
+            __syncwarp();
+#pragma unroll
+            for (int nt = 0; nt < kKeys / 8; ++nt)
+#pragma unroll
+                for (int e = 0; e < 2; ++e)
+#pragma unroll
+                    for (int c = 0; c < 2; ++c)
+                        s[nt][2 * e + c] = sScore[rg][g + 8 * e][nt * 8 + 2 * t + c];
+            __syncwarp();
+            return;
+        }
 #pragma unroll
         for (int kb = 0; kb < kKeys / 16; ++kb)
 #pragma unroll
@@ -468,17 +530,44 @@ __global__ void __launch_bounds__(RG * 32, 1) attn_mma_kernel(MmaArgs a, int row
         cp_commit();
     }
     // Form the query fragments while the cache tiles load.
+    if constexpr (kNativeQK) {
+        const int l16 = lane & 15, hk = lane >> 4;
+        const bool hok = l16 < G;
+        const float* qrow = hok ? (a.q + ((size_t) rrow[0] * sh.n_head + (size_t) h * G + l16) * HD) : nullptr;
 #pragma unroll
-    for (int ks = 0; ks < KS; ++ks)
+        for (int ks = 0; ks < KS; ++ks) {
+            const int d0 = ks * 16 + hk * 8;
+            uint32_t w[4], w2[4];
+            if (qrow) {
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const int e = r & 1, d = ks * 16 + 2 * t + (r >> 1) * 8;
-            const float2 v = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + d);
-            const __half2 hi = __floats2half2_rn(v.x, v.y);
-            qf[ks][r] = rok[e] ? *reinterpret_cast<const unsigned*>(&hi) : 0u;
-            const float2 hv = __half22float2(hi);
-            ql[ks][r] = rok[e] ? pack_h2(v.x - hv.x, v.y - hv.y) : 0u;
+                for (int j = 0; j < 4; ++j) {
+                    const float vx = qrow[d0 + 2 * j], vy = qrow[d0 + 2 * j + 1];
+                    const __half2 hv = __floats2half2_rn(vx, vy);
+                    w[j] = *reinterpret_cast<const unsigned*>(&hv);
+                    const float2 hf = __half22float2(hv);
+                    const __half2 hl = __floats2half2_rn(vx - hf.x, vy - hf.y);
+                    w2[j] = *reinterpret_cast<const unsigned*>(&hl);
+                }
+            } else {
+                w[0] = w[1] = w[2] = w[3] = 0u;
+                w2[0] = w2[1] = w2[2] = w2[3] = 0u;
+            }
+            qn[ks] = make_uint4(w[0], w[1], w[2], w[3]);
+            qn2[ks] = make_uint4(w2[0], w2[1], w2[2], w2[3]);
         }
+    } else {
+#pragma unroll
+        for (int ks = 0; ks < KS; ++ks)
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int e = r & 1, d = ks * 16 + 2 * t + (r >> 1) * 8;
+                const float2 v = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + d);
+                const __half2 hi = __floats2half2_rn(v.x, v.y);
+                qf[ks][r] = rok[e] ? *reinterpret_cast<const unsigned*>(&hi) : 0u;
+                const float2 hv = __half22float2(hi);
+                ql[ks][r] = rok[e] ? pack_h2(v.x - hv.x, v.y - hv.y) : 0u;
+            }
+    }
     if (has_shared) {
         if constexpr (!kDirect && !R::kFrag) {
             // The second group is committed even when there is only one tile.

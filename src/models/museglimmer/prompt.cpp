@@ -588,7 +588,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     constexpr int kSlice = 4;
     static const bool pprof = std::getenv("BASALT_PROMPT_PROF") != nullptr;
     for (int l = l0; l < l1; ++l) {
-        const bool pp = pprof && l == 50;
+        const bool pp = pprof && (l == 0 || l == 1 || l == 50 || l == 51);
         long long pt[8] = {};
         auto pus = [](){ return (long long) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
         auto pmark = [&](int i){ if (pp) { cudaStreamSynchronize(st); pt[i] = pus(); } };
@@ -725,7 +725,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         if (has(l, {At::Stream})) adapt(l, {{At::Stream, x_}}, E, x_);
         if (l + 1 < g.n_layers && !next_stq) attn_input(l + 1);
         pmark(6);
-        if (pp) basalt::log::info("basalt mb", "p20 rows=%d qkv=%.2f attnprep=%.2f attn=%.2f o=%.2f mlp=%.2f rest=%.2f ms", rows,
+        if (pp) basalt::log::info("basalt mb", "p20 l=%d w=%d rows=%d qkv=%.2f attnprep=%.2f attn=%.2f o=%.2f mlp=%.2f rest=%.2f ms", l, w.sh.window, rows,
             (pt[1]-pt[0])/1000.0, (pt[2]-pt[1])/1000.0, (pt[3]-pt[2])/1000.0, (pt[4]-pt[3])/1000.0, (pt[5]-pt[4])/1000.0, (pt[6]-pt[5])/1000.0);
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);

@@ -480,6 +480,16 @@ __global__ void __launch_bounds__(kHad) stq_dense_swiglu_kernel(const float* ug,
 using wd_f16x8 = _Float16 __attribute__((ext_vector_type(8)));
 using wd_f32x8 = float __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ int wd_swz8(int row, int chunk) { return (chunk ^ (row & 7)) << 3; }
+__device__ __forceinline__ int wd_swz4(int row, int chunk) { return (chunk ^ (row & 3)) << 3; }
+
+// Uniform-base global word load: keeps the weight pointer in an SGPR pair and the per-lane word offset in 32 bits
+// (one vector add per load instead of a 64-bit pointer add pair). All issued loads are awaited by gld_wait().
+__device__ __forceinline__ uint32_t gld_u32_sbase(uint64_t sbase, uint32_t byte_off) {
+    uint32_t v;
+    asm volatile("global_load_b32 %0, %1, %2" : "=v"(v) : "v"(byte_off), "s"(sbase));
+    return v;
+}
+__device__ __forceinline__ void gld_wait() { asm volatile("s_wait_loadcnt 0" ::: "memory"); }
 
 template <class Policy, int BM>
 __global__ void __launch_bounds__((BM == 16 ? 128 : 256), 2) stq_dense_wmma_kernel(DenseRowsArgs a, int force_mat) {
@@ -510,43 +520,46 @@ __global__ void __launch_bounds__((BM == 16 ? 128 : 256), 2) stq_dense_wmma_kern
     const __half* hi_m = a.hi;   // the dense hi layout already carries the matrix index (m*(K/16)+kt)
     float* om = a.out + (size_t) mat * (size_t) a.T * (size_t) a.rows;
     const int n_stages = a.K / BK;
+    const int wu = __hip_readfirstlane(warp);
+    const int pb_my = pb_base + (BM == 16 ? (wu >> 1) : (wu >> 2));
+    const int band_my = BM == 16 ? (wu & 1) : ((wu >> 1) & 1);
+    const int ktbase_my = BM == 16 ? 0 : ((wu & 1) * 2);
+    const int wstage0_off = (pb_my * kt_n + ktbase_my) * n + band_my * W32;
+    const int hi_tok_off = (mat * kt_n * a.T + tok_row) * 16;
+    const int act_kt_stride = a.T * 16;
+    const int inv_m_off = mat * nb * a.T;
+    int woff[WQ][4];
+#pragma unroll
+    for (int q = 0; q < WQ; ++q)
+#pragma unroll
+        for (int j = 0; j < LW::NW; ++j) woff[q][j] = (q * n + lw.idx[j]) * 4;
+    const uint64_t wbase_s = __hip_readfirstlane((uint64_t) (uintptr_t) wbase + (uint64_t) wstage0_off * 4u);
 
     struct StageReg { uint4 act[2]; uint32_t ww[WQ][4]; };
     auto fetch_stage = [&](int st, StageReg& r) {
         if (rr < BM) {
             uint4 A = make_uint4(0, 0, 0, 0), B = make_uint4(0, 0, 0, 0);
             if (tok_row < a.T) {
-                const int kt = st * 4 + part;
-                const __half* p = hi_m + ((((size_t) mat * (size_t) kt_n + (size_t) kt) * (size_t) a.T +
-                                           (size_t) tok_row) * 16u);
+                const __half* p = hi_m + (hi_tok_off + (st * 4 + part) * act_kt_stride);
                 A = reinterpret_cast<const uint4*>(p)[0];
                 B = reinterpret_cast<const uint4*>(p)[1];
             }
             r.act[0] = A;
             r.act[1] = B;
         }
+        const uint64_t sb = wbase_s + (uint64_t) st * (uint64_t) (4 * n * 4);
 #pragma unroll
         for (int q = 0; q < WQ; ++q) {
-            const int tile = warp * WQ + q;
-            const int band_local = tile >> 2;
-            const int kt_local = tile & 3;
-            const int kt_global = st * 4 + kt_local;
-            const int pb = pb_base + (band_local >> 1);
-            const int band = band_local & 1;
-            const uint32_t* band_ptr = wbase + (((size_t) pb * (size_t) kt_n + (size_t) kt_global) * (size_t) n) +
-                                       (size_t) band * (size_t) W32;
 #pragma unroll
-            for (int j = 0; j < LW::NW; ++j) r.ww[q][j] = band_ptr[lw.idx[j]];
+            for (int j = 0; j < LW::NW; ++j) r.ww[q][j] = gld_u32_sbase(sb, (uint32_t) woff[q][j]);
         }
     };
 
     wd_f32x8 rh[MT], c[MT][2];
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) { rh[mt] = {}; c[mt][0] = {}; c[mt][1] = {}; }
-    StageReg cur;
-    fetch_stage(0, cur);
-#pragma unroll 1
-    for (int st = 0; st < n_stages; ++st) {
+    auto prepare_stage = [&](int st, const StageReg& cur) {
+        gld_wait();
         if (rr < BM) {
             const uint4 A = cur.act[0], B = cur.act[1];
             *reinterpret_cast<uint4*>(&sA[rr][wd_swz8(rr, 2 * part)]) = make_uint4(A.x, A.z, B.x, B.z);
@@ -568,41 +581,50 @@ __global__ void __launch_bounds__((BM == 16 ? 128 : 256), 2) stq_dense_wmma_kern
             *reinterpret_cast<uint32_t*>(&sW[r1][wd_swz8(r1, 2 * kt_local + 1) + 2 * t]) = af[3];
         }
         __syncthreads();
-        StageReg nxt;
-        if (st + 1 < n_stages) fetch_stage(st + 1, nxt);
-        if ((st & 1) == 0) {
+    };
+    auto compute_stage = [&]() {
+        const int rowW = wn * 16 + l16;
 #pragma unroll
-            for (int mt = 0; mt < MT; ++mt) { c[mt][0] = {}; c[mt][1] = {}; }
-        }
-        {
-            const int rowW = wn * 16 + l16;
+        for (int ks = 0; ks < 4; ++ks) {
+            const int chunk = ks * 2 + hi_l;
+            const wd_f16x8 bvec = *reinterpret_cast<const wd_f16x8*>(&sW[rowW][wd_swz8(rowW, chunk)]);
 #pragma unroll
-            for (int ks = 0; ks < 4; ++ks) {
-                const int chunk = ks * 2 + hi_l;
-                const wd_f16x8 bvec = *reinterpret_cast<const wd_f16x8*>(&sW[rowW][wd_swz8(rowW, chunk)]);
-#pragma unroll
-                for (int mt = 0; mt < MT; ++mt) {
-                    const int rowA = wm * 32 + mt * 16 + l16;
-                    const wd_f16x8 avec = *reinterpret_cast<const wd_f16x8*>(&sA[rowA][wd_swz8(rowA, chunk)]);
-                    c[mt][ks & 1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvec, c[mt][ks & 1]);
-                }
+            for (int mt = 0; mt < MT; ++mt) {
+                const int rowA = wm * 32 + mt * 16 + l16;
+                const wd_f16x8 avec = *reinterpret_cast<const wd_f16x8*>(&sA[rowA][wd_swz8(rowA, chunk)]);
+                c[mt][ks & 1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvec, c[mt][ks & 1]);
             }
         }
         __syncthreads();
-        if ((st & 1) == 1) {
+    };
+    StageReg cur;
+    fetch_stage(0, cur);
+#pragma unroll 1
+    for (int st = 0; st < n_stages; st += 2) {
+        prepare_stage(st, cur);
+        StageReg nxt;
+        if (st + 1 < n_stages) fetch_stage(st + 1, nxt);
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) { c[mt][0] = {}; c[mt][1] = {}; }
+        compute_stage();
+        if (st + 1 < n_stages) {
+            prepare_stage(st + 1, nxt);
+            if (st + 2 < n_stages) fetch_stage(st + 2, cur);
+            compute_stage();
+        }
+        {
             const int b128 = st >> 1;
-            const float* inv_b = a.inv + ((size_t) mat * (size_t) nb + (size_t) b128) * (size_t) a.T;
+            const int inv_b_off = inv_m_off + b128 * a.T;
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
                 const int tok = m0 + wm * 32 + mt * 16 + hi_l * 8;
                 float iv[8];
 #pragma unroll
-                for (int q = 0; q < 8; ++q) iv[q] = __ldg(inv_b + min(tok + q, a.T - 1));
+                for (int q = 0; q < 8; ++q) iv[q] = __ldg(a.inv + (inv_b_off + min(tok + q, a.T - 1)));
 #pragma unroll
                 for (int q = 0; q < 8; ++q) rh[mt][q] = fmaf(c[mt][0][q] + c[mt][1][q], iv[q], rh[mt][q]);
             }
         }
-        if (st + 1 < n_stages) cur = nxt;
     }
 
     const int row_out = block_n * 64 + wn * 16 + l16;
