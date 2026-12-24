@@ -492,7 +492,7 @@ __device__ __forceinline__ uint32_t gld_u32_sbase(uint64_t sbase, uint32_t byte_
 __device__ __forceinline__ void gld_wait() { asm volatile("s_wait_loadcnt 0" ::: "memory"); }
 
 template <class Policy, int BM>
-__global__ void __launch_bounds__((BM == 16 ? 128 : 256), 2) stq_dense_wmma_kernel(DenseRowsArgs a, int force_mat) {
+__global__ void __launch_bounds__((BM == 16 ? 128 : 256), (BM == 16 ? 4 : 2)) stq_dense_wmma_kernel(DenseRowsArgs a, int force_mat) {
     using LW = typename Policy::LW;
     constexpr int BN = 64, BK = 64;
     constexpr int WQ = BM == 16 ? 4 : 2;
