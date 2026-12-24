@@ -656,56 +656,6 @@ void f32_rows_dot(const float*, const float*, float*, int64_t, int64_t, int64_t,
     throw std::runtime_error("hip_compat: f32_rows_dot is not implemented on HIP");
 }
 
-void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
-               int group, void* stream, const WindowSegs*) {
-    const unsigned g = (unsigned) std::min<int64_t>((T * H + 255) / 256, 65535);
-    dyn_conv2_kernel<<<g, 256, 0, (cudaStream_t) stream>>>(x, dyn, ld_dyn, base, out, T, H, group, false, false);
-    ck("dyn_conv2");
-}
-
-void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T,
-                   int64_t H, int group, void* stream, const WindowSegs*) {
-    const unsigned g = (unsigned) std::min<int64_t>((T * H + 255) / 256, 65535);
-    dyn_conv2_kernel<<<g, 256, 0, (cudaStream_t) stream>>>(x, dyn, ld_dyn, base, out, T, H, group, true, false);
-    ck("dyn_conv2_add");
-}
-
-void dyn_conv2_bf16(const float* x, const float* dyn, int64_t ld_dyn, const float* base, void* out, int64_t T,
-                    int64_t H, int group, void* stream, const WindowSegs*) {
-    const unsigned g = (unsigned) std::min<int64_t>((T * H + 255) / 256, 65535);
-    dyn_conv2_kernel<<<g, 256, 0, (cudaStream_t) stream>>>(x, dyn, ld_dyn, base, static_cast<float*>(out), T, H,
-                                                          group, false, true);
-    ck("dyn_conv2_bf16");
-}
-
-// The remaining dense_ops entry points belong to other models (GDN / attention prep) or the tree drafters; the STQ
-// path does not call them (spec 0).
-void candidate_path(const float*, int, int, const float*, const uint16_t*, const uint16_t*, int, const int32_t*, int,
-                    int32_t*, float*, const CandidateDraw&, void*, const float*, const float*, float*,
-                    const SelectorRows&) {
-    throw std::runtime_error("hip_compat: candidate_path is not implemented on HIP");
-}
-size_t candidate_path_pair_floats(int, int) { return 0; }
-void candidate_path_slots(const float*, int, int, const float*, const uint16_t*, const uint16_t*, int, const int32_t*,
-                          int, int32_t*, float*, int, int64_t, int64_t, int64_t, int64_t, void*,
-                          const SelectorRows&, const CandidateDraw*) {
-    throw std::runtime_error("hip_compat: candidate_path_slots is not implemented on HIP");
-}
-void candidate_tree(const float*, int, int, const float*, const uint16_t*, const uint16_t*, int, const int32_t*, int,
-                    int, DraftTree*, void*, const float*, const float*, float*) {
-    throw std::runtime_error("hip_compat: candidate_tree is not implemented on HIP");
-}
-void compact_tree_rec(float*, int, float*, float*, float*, float*, int, int, int, int, TreePath, void*) {
-    throw std::runtime_error("hip_compat: compact_tree_rec is not implemented on HIP");
-}
-void compact_tree_kv(const KvCompactPlan&, int64_t, TreePath, void*) {
-    throw std::runtime_error("hip_compat: compact_tree_kv is not implemented on HIP");
-}
-void tree_verify_sample(const float*, int, int, const DraftTree*, const int32_t*, float, uint64_t, uint64_t,
-                        TreeVerifyOut*, void*) {
-    throw std::runtime_error("hip_compat: tree_verify_sample is not implemented on HIP");
-}
-
 // ---- public: sampler -----------------------------------------------------------------------------------------------
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
@@ -881,26 +831,5 @@ void native_mxfp8_mmvq_pair(const void*, const void*, const void*, float*, float
 // ---- remaining shared-kernel entry points referenced by the engine -------------------------------------------------
 
 std::size_t native_q8_1_bytes(int n_in, int ncols) { return (std::size_t) ncols * (std::size_t) (n_in / 32) * 36u; }
-
-size_t gqa_decode_scratch_floats(int64_t max_cells, int T, int n_head, int head_dim) {
-    (void) max_cells;
-    return (size_t) T * (size_t) n_head * 8u * (size_t) (head_dim + 2);
-}
-
-void gqa_window_attn_segs(const float*, int, int, int, const GqaWindowSeg*, int, float*, int64_t, float*, void*, bool,
-                          uint16_t*) {
-    throw std::runtime_error("hip_compat: gqa_window_attn_segs is not implemented on HIP");
-}
-
-void attn_qk_prepare(const float*, const float*, const float*, const float*, const float*, float, const RopeSpec&,
-                     const int32_t*, int64_t, int, int, float*, uint16_t*, uint16_t*, int64_t, void*, int, bool, int64_t,
-                     const int32_t*, KvInt8, KvFar) {
-    throw std::runtime_error("hip_compat: attn_qk_prepare is not implemented on HIP");
-}
-
-void attn_qk_prepare_segs(const float*, const float*, const float*, const float*, const float*, float, const RopeSpec&,
-                          const int32_t*, int, int, float*, const PrepSegs&, void*, int, bool, int64_t) {
-    throw std::runtime_error("hip_compat: attn_qk_prepare_segs is not implemented on HIP");
-}
 
 }  // namespace basalt::kernels

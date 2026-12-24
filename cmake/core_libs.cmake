@@ -141,14 +141,14 @@ if(BASALT_BACKEND STREQUAL "HIP")
   # gfx1201 (RDNA4): these CUDA-only kernels have no RDNA4 path yet; hip_compat.cu supplies the entry points the
   # staged models need (dense_ops basics, sampler, q8_1/mxfp8 stubs) so the engine links and runs the HIP paths.
   basalt_drop_sources(kernels "(dense_ops|exl3_kernels|gdn_prompt|gdn_window|iq_kernels|mhc|native_bf16|native_mmvq|native_mmvq_mx|native_mmvq_wide_q80|native_mmvq_wide_kquant|q6k_vhead|q80_screen|router|sampler|tp_allreduce|tp_head)\\.cu$")
-  target_sources(kernels PRIVATE src/kernels/cuda/hip_compat.cu)
+  target_sources(kernels PRIVATE src/kernels/cuda/hip_compat.cu src/kernels/cuda/hip_dense_extra.cu)
 endif()
 
 # Tensor-core tiles and GQA's packed E2M1 KV conversion require architecture-specific instructions.
 add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu
   src/kernels/cuda/gqa_attn.cu)
 if(BASALT_BACKEND STREQUAL "HIP")
-  basalt_drop_sources(kernels_tile "(gqa_attn|head_topk|moe_tile|q8_mma)\\.cu$")
+  basalt_drop_sources(kernels_tile "(head_topk|moe_tile|q8_mma)\\.cu$")
   target_sources(kernels_tile PRIVATE src/kernels/cuda/hip_empty.cu)
 endif()
 basalt_target_arch(kernels_tile)

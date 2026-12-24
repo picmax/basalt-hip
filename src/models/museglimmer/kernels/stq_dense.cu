@@ -336,6 +336,9 @@ __device__ __forceinline__ void simt_stage(const DenseRowsArgs& a, unsigned bx, 
     const int g = lane >> 2, t = lane & 3;   // fragment lane mapping
     const uint32_t* hi_words = reinterpret_cast<const uint32_t*>(a.hi);
     const int T = a.T;
+    const int toff = (int) blockIdx.y * 8;
+    const int Tg = min(8, T - toff);
+    if (Tg <= 0) return;
 
     bk::pdl_wait();
     float rh[2][2][8];
@@ -359,8 +362,8 @@ __device__ __forceinline__ void simt_stage(const DenseRowsArgs& a, unsigned bx, 
         for (int kk = 0; kk < 8; ++kk) {
             const int kt = b * 8 + kk;
             float2 act0[8], act1[8];
-            for (int c = 0; c < T; ++c) {
-                const size_t base = (((size_t) m * (size_t) kt_n + (size_t) kt) * (size_t) T + (size_t) c) * 8u;
+            for (int c = 0; c < Tg; ++c) {
+                const size_t base = (((size_t) m * (size_t) kt_n + (size_t) kt) * (size_t) T + (size_t) (toff + c)) * 8u;
                 const __half2 h0 = *reinterpret_cast<const __half2*>(hi_words + base + 2 * t);
                 const __half2 h1 = *reinterpret_cast<const __half2*>(hi_words + base + 2 * t + 1);
                 act0[c] = __half22float2(h0);
@@ -377,15 +380,15 @@ __device__ __forceinline__ void simt_stage(const DenseRowsArgs& a, unsigned bx, 
                 const float2 w1 = __half22float2(*reinterpret_cast<const __half2*>(&af[1]));
                 const float2 w2 = __half22float2(*reinterpret_cast<const __half2*>(&af[2]));
                 const float2 w3 = __half22float2(*reinterpret_cast<const __half2*>(&af[3]));
-                for (int c = 0; c < T; ++c) {
+                for (int c = 0; c < Tg; ++c) {
                     const float2 a0 = act0[c], a1 = act1[c];
                     dh[bnd][0][c] += w0.x * a0.x + w0.y * a0.y + w2.x * a1.x + w2.y * a1.y;
                     dh[bnd][1][c] += w1.x * a0.x + w1.y * a0.y + w3.x * a1.x + w3.y * a1.y;
                 }
             }
         }
-        for (int c = 0; c < T; ++c) {
-            const float iv = __ldg(inv_m + (size_t) b * (size_t) T + (size_t) c);
+        for (int c = 0; c < Tg; ++c) {
+            const float iv = __ldg(inv_m + (size_t) b * (size_t) T + (size_t) (toff + c));
 #pragma unroll
             for (int bnd = 0; bnd < 2; ++bnd)
 #pragma unroll
@@ -394,7 +397,7 @@ __device__ __forceinline__ void simt_stage(const DenseRowsArgs& a, unsigned bx, 
     }
     bk::pdl_launch_dependents();
     // reduce over the 4 t-lanes (lane bits 0..1); lane bits 2..4 are g
-    for (int c = 0; c < T; ++c) {
+    for (int c = 0; c < Tg; ++c) {
 #pragma unroll
         for (int bnd = 0; bnd < 2; ++bnd) {
 #pragma unroll
@@ -408,12 +411,12 @@ __device__ __forceinline__ void simt_stage(const DenseRowsArgs& a, unsigned bx, 
     }
     __syncthreads();
     float* om = a.out + (size_t) m * (size_t) a.T * (size_t) a.rows;
-    for (int idx = (int) threadIdx.x; idx < 32 * a.T; idx += 32 * kDecodeWarps) {
+    for (int idx = (int) threadIdx.x; idx < 32 * Tg; idx += 32 * kDecodeWarps) {
         const int c = idx >> 5, o = idx & 31, s2 = o >> 4, o16 = o & 15;
         float v = part[s2][0][c][o16];
 #pragma unroll
         for (int w = 1; w < kDecodeWarps; ++w) v += part[s2][w][c][o16];
-        om[(size_t) c * (size_t) a.rows + (size_t) 32 * (size_t) pb + (size_t) o] = v;
+        om[(size_t) (toff + c) * (size_t) a.rows + (size_t) 32 * (size_t) pb + (size_t) o] = v;
     }
 }
 
@@ -486,35 +489,38 @@ void launch_t8_grid(Kernel kernel, dim3 grd, dim3 blk, cudaStream_t st, const De
 }
 
 void launch_rows(const DenseRowsArgs& a, cudaStream_t st) {
+#if !(defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__))
     if (a.T >= 9) {
         launch_dense_ws(a, st);
         check_cuda("stq_dense_ws");
         return;
     }
+#endif
     const dim3 grd((unsigned) (a.n_mat * (a.rows / 32)));
     const dim3 blk(32 * kDecodeWarps);
 #if defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__)
     static const bool simt_old = std::getenv("BASALT_STQ_T8_OLD") != nullptr;
     if (!simt_old) {
+        const dim3 grd_hip(grd.x, (unsigned) ((a.T + 7) / 8));
         if (a.n_mat == 2 && a.n != a.n1) {
-            if (a.n <= 42 && a.n1 <= 42) launch_t8_grid(stq_dense_simt_kernel<DynDecodePolicy<1>>, grd, blk, st, a);
-            else launch_t8_grid(stq_dense_simt_kernel<DynDecodePolicy<2>>, grd, blk, st, a);
+            if (a.n <= 42 && a.n1 <= 42) launch_t8_grid(stq_dense_simt_kernel<DynDecodePolicy<1>>, grd_hip, blk, st, a);
+            else launch_t8_grid(stq_dense_simt_kernel<DynDecodePolicy<2>>, grd_hip, blk, st, a);
         } else {
             switch (a.n) {
-                case 40: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<40>>, grd, blk, st, a); break;
-                case 46: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<46>>, grd, blk, st, a); break;
-                case 48: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<48>>, grd, blk, st, a); break;
-                case 50: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<50>>, grd, blk, st, a); break;
-                case 52: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<52>>, grd, blk, st, a); break;
-                case 54: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<54>>, grd, blk, st, a); break;
-                case 56: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<56>>, grd, blk, st, a); break;
-                case 58: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<58>>, grd, blk, st, a); break;
-                case 60: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<60>>, grd, blk, st, a); break;
-                case 62: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<62>>, grd, blk, st, a); break;
-                case 64: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<64>>, grd, blk, st, a); break;
+                case 40: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<40>>, grd_hip, blk, st, a); break;
+                case 46: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<46>>, grd_hip, blk, st, a); break;
+                case 48: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<48>>, grd_hip, blk, st, a); break;
+                case 50: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<50>>, grd_hip, blk, st, a); break;
+                case 52: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<52>>, grd_hip, blk, st, a); break;
+                case 54: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<54>>, grd_hip, blk, st, a); break;
+                case 56: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<56>>, grd_hip, blk, st, a); break;
+                case 58: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<58>>, grd_hip, blk, st, a); break;
+                case 60: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<60>>, grd_hip, blk, st, a); break;
+                case 62: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<62>>, grd_hip, blk, st, a); break;
+                case 64: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<64>>, grd_hip, blk, st, a); break;
                 default:
-                    if (a.n <= 42) launch_t8_grid(stq_dense_simt_kernel<DynDecodePolicy<1>>, grd, blk, st, a);
-                    else launch_t8_grid(stq_dense_simt_kernel<DynDecodePolicy<2>>, grd, blk, st, a);
+                    if (a.n <= 42) launch_t8_grid(stq_dense_simt_kernel<DynDecodePolicy<1>>, grd_hip, blk, st, a);
+                    else launch_t8_grid(stq_dense_simt_kernel<DynDecodePolicy<2>>, grd_hip, blk, st, a);
                     break;
             }
         }

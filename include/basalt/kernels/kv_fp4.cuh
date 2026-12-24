@@ -62,6 +62,18 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte
     const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_byte, __NV_E4M3).x;
     const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
     uint4 out;
+#if defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__)
+    uint32_t* o = &out.x;
+    const float sc = __half2float(__ushort_as_half(sh));
+    static constexpr float tab[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t byte = (codes >> (8 * i)) & 0xffu;
+        const float a = tab[byte & 7u] * ((byte & 8u) ? -1.f : 1.f) * sc;
+        const float b = tab[(byte >> 4) & 7u] * ((byte & 0x80u) ? -1.f : 1.f) * sc;
+        const __half2 h = __floats2half2_rn(a, b);
+        o[i] = *reinterpret_cast<const uint32_t*>(&h);
+    }
+#else
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         ".reg .b32 t0, t1, t2, t3;\n"
@@ -77,6 +89,7 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte
         "}\n"
         : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
         : "r"(codes), "r"(sc2));
+#endif
     return out;
 }
 
