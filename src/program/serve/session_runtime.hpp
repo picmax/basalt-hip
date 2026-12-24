@@ -209,6 +209,7 @@ private:
 class SessionRequest final : public Request {
 public:
     explicit SessionRequest(SessionRuntime& runtime) : Request(runtime), rt_(runtime) {}
+    bool fold_prompt_tail() const override { return rt_.session().fold_prompt_tail(); }
 
     static constexpr bool kSpeculates = true;
     /// Before each decode window, the model's upkeep a batch round runs before its windows (an adaptive expert tier follows

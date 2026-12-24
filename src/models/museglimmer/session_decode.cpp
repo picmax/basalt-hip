@@ -11,6 +11,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (model::Result t; tree_window(r, t)) return t;
     std::string err;
+    const bool folded = tail_logits_ready_ && r.n_tokens == 1 && r.pos == tail_pos_;
+    if (tail_logits_ready_ && !folded) tail_logits_ready_ = false;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     const int cap = m_.verify_rows();
     for (int t0 = 0; t0 < r.n_tokens; t0 += cap) {
@@ -18,8 +20,12 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         const bool last = t0 + n == r.n_tokens;
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
-        if (!forward(r.tokens + t0, n, r.pos + t0, head, err)) return {model::Status::Error, "museglimmer: " + err};
-        draft_commit(x_->draft.dacc, n, r.pos + t0, stream_);
+        if (folded && t0 == 0) {
+            tail_logits_ready_ = false;   // the prompt read already ran this row and its head
+        } else {
+            if (!forward(r.tokens + t0, n, r.pos + t0, head, err)) return {model::Status::Error, "museglimmer: " + err};
+            draft_commit(x_->draft.dacc, n, r.pos + t0, stream_);
+        }
         for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
         head_rows_ = head;
         if (!want) continue;

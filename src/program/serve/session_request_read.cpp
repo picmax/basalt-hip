@@ -193,7 +193,7 @@ Flow SessionRequest::read_to(int64_t to) {
     // The checkpoint this part ends with. A turn checkpoint the model may save behind its read end is read past to the
     // last prompt token: the cut would leave a short part of its own (with the model's own chunking, same rows, same bits).
     int64_t ck_to = part_checkpoint(to) ? to : -1;
-    if (rt_.session().prompt_fold_window() <= 1 && !rt_.session().prefill_yieldable() &&
+    if (!fold_tail_ && rt_.session().prompt_fold_window() <= 1 && !rt_.session().prefill_yieldable() &&
         lag_turn_checkpoint(to, turn_at, n - 1, rt_.session().checkpoint_lag_rows())) {
         ck_to = turn_at;
         to = n - 1;

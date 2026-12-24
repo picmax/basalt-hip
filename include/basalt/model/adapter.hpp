@@ -225,6 +225,9 @@ public:
     virtual int64_t prompt_checkpoint_rows() const { return 0; }
     /// A text read can return at a committed boundary, keeping the session's KV, running state and draft context.
     virtual bool prefill_yieldable() const { return false; }
+    /// A prompt read may include the last prompt token; the model keeps its head logits so the first decode window
+    /// skips the one-row forward pass instead of processing it again.
+    virtual bool fold_prompt_tail() const { return false; }
     /// True when prefill_chunk accepts mixed text + PrefillImageSpan blocks in a single call.
     virtual bool prefill_mixed_images() const { return false; }
     /// Preferred token span when coalescing mixed text + image blocks (0: engine default).

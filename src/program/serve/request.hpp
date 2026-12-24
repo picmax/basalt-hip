@@ -8,6 +8,7 @@ namespace basalt::program::serve {
 class Request {
 public:
     explicit Request(Runtime& runtime) : runtime_(runtime) {}
+    virtual bool fold_prompt_tail() const { return false; }
     virtual ~Request() = default;
     Flow execute();
 
@@ -175,6 +176,7 @@ protected:
     bool stride_checkpoint(int64_t to) const { return std::binary_search(stride_at.begin(), stride_at.end(), to); }
     int64_t at{};
     int64_t fold_p0{};
+    bool fold_tail_ = false;
     /// A batch admission's short prompt part that its slot reads in the batch windows (BSlot::pend): its first position,
     /// or -1 (read here)
     int64_t defer_read{-1};

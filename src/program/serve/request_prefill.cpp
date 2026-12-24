@@ -122,7 +122,12 @@ Flow Request::read_prompt() {
         const int64_t from = std::max(at, pictures);
         stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
     }
-    std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
+    const bool fold_tail = fold_prompt_tail() && ppl == nullptr && runtime_.req_imgs.empty();
+    const int64_t tail_stop = fold_tail ? n : n - 1;
+    fold_tail_ = fold_tail;
+    const int64_t turn_stop = fold_tail && turn_at == n - 1 ? n : turn_at;
+    std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_stop, tail_stop};
+    if (fold_tail) stops.assign(1, n);   // one read: the tail carries the last token and its head
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
     std::sort(stops.begin(), stops.end());
     // the last window of the last windowed part carries the last prompt token too: the first generated

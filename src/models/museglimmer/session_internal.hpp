@@ -115,6 +115,7 @@ public:
     bool init(std::string& err);
     // session_decode.cpp
     model::Result decode_window(const model::DecodeRequest& r) override;
+    void tail_head_from_xn(int rows, cudaStream_t st);
     /// The drafter's view of the target's states: tap j (0..kTaps-1) is the residual after layer kTapLayers[j], `rows`
     /// fp32 rows of n_embd at `x`, projected into the scratch's tap sum (drafter.cpp). A no-op without a drafter.
     void drafter_tap(int j, const float* x, int rows);
@@ -155,6 +156,7 @@ protected:
 public:
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    bool fold_prompt_tail() const override { return !m_.pack().mx8 && !m_.cut().split() && !m_.layer(0).stq_qgkv.blob; }
     // [vision] a picture's rows: the encoder's region borrows the prompt path's buffers (and the room planned beside the
     // caches) while a request's pictures are read; images_done gives it back
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
@@ -321,6 +323,8 @@ private:
     bool adapted_ = false;                   // the rows staged last have adapters
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
+    bool tail_logits_ready_ = false;
+    int64_t tail_pos_ = -1;
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
 };
 

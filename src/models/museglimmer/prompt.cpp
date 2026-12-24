@@ -289,6 +289,18 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, adapter);
 }
 
+void PromptPath::tail_logits(int rows, float* logits, cudaStream_t st) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    const int E = g.n_embd;
+    bk::rms_norm_rows(x_ + (size_t) (rows - 1) * (size_t) E, m.output_norm(), tmp_, 1, E, g.rms_eps, st);
+    uint16_t* act = reinterpret_cast<uint16_t*>(qg_);
+    wg::pack(tmp_, E, E, 1, act, st);
+    const Mat& hm = m.head();
+    product(hm, mlp_, hm.rows, act, 1, st);
+    softcap_rows(mlp_, hm.rows, 1, g.n_vocab, g.out_mult, g.softcap, logits, st);
+}
+
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
 // accumulation) from the matrix's values written out as bf16 for the call (exact), its tensor scale applied to the sums.
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {

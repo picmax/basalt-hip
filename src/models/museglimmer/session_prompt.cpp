@@ -6,6 +6,15 @@
 
 namespace basalt::models::museglimmer {
 
+void Session::tail_head_from_xn(int rows, cudaStream_t st) {
+    Shared& x = *x_;
+    const int E = g_.n_embd;
+    wg::pack(x.xn + (size_t) (rows - 1) * (size_t) E, E, E, 1, x.act, st);
+    const Mat& hm = m_.head();
+    product(x, hm, x.hraw, hm.rows, 1, x.act, st);
+    softcap_rows(x.hraw, hm.rows, 1, g_.n_vocab, g_.out_mult, g_.softcap, logits_, st);
+}
+
 // A prompt read in pieces of the canonical grid (each ends at the next multiple of kChunk of the absolute position): a
 // piece that reaches past its chunk's first decode window of rows runs the prompt path, one within them decode windows,
 // so a prompt's rows take the same arithmetic in one call, one call a piece, or calls cut past a chunk's first window
@@ -26,6 +35,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     const bool pipeline = !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), m_.has_drafter());
     bool staged = false;
     int windows = 0;
+    tail_logits_ready_ = false;
     for (int t0 = 0; t0 < r.n_tokens;) {
         // Drain a chunk already started on the first card, but never start another after a stop.
         const bool stop = r.stop && r.stop();
@@ -48,22 +58,40 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
+            bool folded = false;
+            if (t0 + n == r.n_tokens && fold_prompt_tail()) {
+                sh_->prompt.tail_logits(n, logits_, ps);
+                folded = true;
+            }
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             head_rows_ = 0;     // no logits for these rows
+            if (folded) { head_rows_ = 1; tail_logits_ready_ = true; tail_pos_ = at + n - 1; }
         } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
             if (!sh_->side) return {model::Status::Error, "museglimmer: a chunk beside the windows of a start without them"};
             x_ = sh_->side.get();
             stage(r.tokens + t0, n, at, nullptr);
             body(n, 0, logits_);
             draft_commit(x_->draft.dacc, n, at, stream_);
+            bool folded = false;
+            if (t0 + n == r.n_tokens && fold_prompt_tail()) {
+                tail_head_from_xn(n, stream_);
+                folded = true;
+            }
             x_ = sh_.get();
             if (!check(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
+            if (folded) { head_rows_ = 1; tail_logits_ready_ = true; tail_pos_ = at + n - 1; }
         } else {
             if (!forward(r.tokens + t0, n, at, 0, err)) return {model::Status::Error, "museglimmer: " + err};
             draft_commit(x_->draft.dacc, n, at, stream_);
+            bool folded = false;
+            if (t0 + n == r.n_tokens && fold_prompt_tail()) {
+                tail_head_from_xn(n, stream_);
+                folded = true;
+            }
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
+            if (folded) { head_rows_ = 1; tail_logits_ready_ = true; tail_pos_ = at + n - 1; }
             ++windows;
         }
         t0 += n;
