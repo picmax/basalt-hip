@@ -7,7 +7,48 @@
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cuda_fp16.h>
+#if !(defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__))
 #include <cuda_fp8.h>
+#else
+#include <cmath>
+#include <cstdint>
+using __nv_fp8_storage_t = unsigned char;
+#ifndef __NV_E4M3
+#define __NV_E4M3 0
+#define __NV_SATFINITE 0
+#endif
+inline __nv_fp8_storage_t h_fp8_from_f32(float v) {
+    const unsigned u = *reinterpret_cast<const unsigned*>(&v);
+    const unsigned sign = (u >> 31) << 7;
+    float a = std::fabs(v);
+    if (!(a == a)) return 0x7f;
+    if (a == 0.f) return (unsigned char) sign;
+    int e; float f = std::frexp(a, &e);        // a = f * 2^e, f in [0.5,1)
+    int exp = e + 6;                            // rebias to 7: a = (2f) * 2^(e-1) -> exp code = e + 6
+    int mant = (int) std::lround((2.f * f - 1.f) * 8.f);
+    if (mant == 8) { mant = 0; ++exp; }
+    if (a >= 448.f) return (unsigned char) (sign | 0x7e);
+    if (exp <= 0) {
+        const float scaled = a / 0.001953125f;  // 2^-9
+        int sm = (int) std::lround(scaled);
+        if (sm <= 0) return (unsigned char) sign;
+        if (sm >= 8) return (unsigned char) (sign | 0x08);
+        return (unsigned char) (sign | sm);
+    }
+    if (exp > 15) return (unsigned char) (sign | 0x7e);
+    return (unsigned char) (sign | (exp << 3) | (mant & 7));
+}
+inline float h_fp8_to_f32(unsigned char b) {
+    const int s = (b >> 7) & 1, e = (b >> 3) & 15, m = b & 7;
+    float v;
+    if (e == 0) v = (float) m * 0.001953125f;
+    else if (e == 15 && m == 7) v = NAN;
+    else v = (1.f + (float) m / 8.f) * std::ldexp(1.f, e - 7);
+    return s ? -v : v;
+}
+#define __nv_cvt_float_to_fp8(x, sat, fmt) h_fp8_from_f32(x)
+#define __nv_cvt_fp8_to_halfraw(x, fmt) h_fp8_to_f32(x)
+#endif
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -482,6 +523,41 @@ int main(int argc, char** argv) {
         run_case(c4, seed++);
     }
 
+    // tree_compact: kept path node cells move to consecutive cells, other cells untouched.
+    {
+        const int cap = 16, cb = 8;
+        std::vector<uint8_t> hk((size_t) cap * 2 * cb), hv((size_t) cap * 2 * cb);
+        for (int cell = 0; cell < cap; ++cell)
+            for (int b = 0; b < 2 * cb; ++b) {
+                hk[(size_t) cell * 2 * cb + b] = (uint8_t) (cell * 17 + b);
+                hv[(size_t) cell * 2 * cb + b] = (uint8_t) (cell * 31 + b);
+            }
+        uint8_t *dk = nullptr, *dv = nullptr;
+        ck(cudaMalloc(&dk, hk.size())); ck(cudaMalloc(&dv, hv.size()));
+        ck(cudaMemcpy(dk, hk.data(), hk.size(), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(dv, hv.data(), hv.size(), cudaMemcpyHostToDevice));
+        mg::TreeCompact tc{};
+        tc.n = 1;
+        tc.c[0] = {dk, dv, cap, 2 * cb, 2 * cb};
+        tc.cell_bytes[0] = cb;
+        tc.w0 = 4;
+        tc.len = 4;
+        tc.path[0] = 0; tc.path[1] = 2; tc.path[2] = 5; tc.path[3] = 7;
+        mg::tree_compact(tc, nullptr);
+        ck(cudaDeviceSynchronize());
+        std::vector<uint8_t> okx(hk.size()), ovx(hv.size());
+        ck(cudaMemcpy(okx.data(), dk, hk.size(), cudaMemcpyDeviceToHost));
+        ck(cudaMemcpy(ovx.data(), dv, hv.size(), cudaMemcpyDeviceToHost));
+        bool ok = true;
+        for (int k = 0; k < 4; ++k)
+            for (int b = 0; b < cb; ++b) {
+                ok = ok && okx[(size_t) (4 + k) * 2 * cb + b] == hk[(size_t) (4 + tc.path[k]) * 2 * cb + b];
+                ok = ok && ovx[(size_t) (4 + k) * 2 * cb + b] == hv[(size_t) (4 + tc.path[k]) * 2 * cb + b];
+            }
+        if (!ok) { std::printf("FAIL tree_compact: kept path cells copied\n"); ++g_failures; }
+        else std::printf("ok   tree_compact: kept path cells copied\n");
+        cudaFree(dk); cudaFree(dv);
+    }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

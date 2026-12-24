@@ -199,6 +199,8 @@ public:
     // drafter.cpp: the block drafter's drafts after `anchor`, the token at `pos`
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
+    kernels::DraftTree* debug_tree_h() { return ds_ ? ds_->tree_h : nullptr; }
+    void debug_tree_arm(int offered) { if (ds_) { ds_->tree_ready = true; ds_->tree_offered = offered; ds_->pending = 0; } }
     // batch_draft.cpp: the blocks of several sessions of this model in passes through the shared scratch
     model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                               int count) override;

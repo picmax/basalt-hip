@@ -12,7 +12,7 @@
 
 namespace basalt::models::museglimmer::stq_detail {
 
-constexpr int kDecodeWarps = 4;
+constexpr int kDecodeWarps = 8;
 
 /// Cached SM count of the current CUDA device (lock-free, safe inside CUDA Graph capture).
 inline int current_device_sm_count() {

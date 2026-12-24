@@ -7,6 +7,7 @@
 // BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either. The oracle follows PierpaoloPernici's community port (its
 // reference's first draft after this anchor).
 #include "models/museglimmer/adapter.hpp"
+#include "models/museglimmer/session_internal.hpp"
 #include "models/museglimmer/pack.hpp"
 
 #include "basalt/program/options.hpp"
@@ -172,6 +173,49 @@ int main(int argc, char** argv) {
     check(marked, "a lone block offers 15 tree nodes, each marked by the chance 2");
     check(tn[0] > 0 && tids[0][0] == (own_rounding ? ids[0][0] : want_ids[0]), "the tree's first node is the path's first draft");
     check(tn[1] == tn[0] && std::memcmp(tids[0], tids[1], sizeof tids[0]) == 0, "the same anchor drafts the same tree bit for bit");
+    // tree verify parity with a forced branched path [0,2,4,6,7]: target KV and drafter taps compaction.
+    {
+        need(ss[0]->draft_begin(next[0], 5, 15), "draft_begin tree");
+        int32_t tmpids[16] = {}; float tmpconf[16] = {}; int tmpn = 0;
+        need(ss[0]->draft_end(tmpids, tmpconf, 15, tmpn, {}), "draft_end tree");
+        auto* s0 = static_cast<basalt::models::museglimmer::Session*>(ss[0]);
+        auto* tr = s0->debug_tree_h();
+        const int32_t tokv[8] = {next[0], 999, 26, 888, 589, 777, 7963, 323};
+        const int32_t par[8] = {-1, 0, 0, 2, 2, 4, 4, 6};
+        const int32_t dep[8] = {0, 1, 1, 2, 2, 3, 3, 4};
+        tr->n_nodes = 8;
+        for (int i = 0; i < 8; ++i) { tr->tokens[i] = tokv[i]; tr->parent[i] = par[i]; tr->depth[i] = dep[i]; }
+        s0->debug_tree_arm(7);
+        int32_t rt[16] = {}; int bonus = -1, acc = 0;
+        model::DecodeRequest tq;
+        tq.tokens = tokv; tq.n_tokens = 8; tq.pos = 5;
+        tq.row_tokens = rt; tq.tree_accepted = &acc; tq.next_token = &bonus;
+        need(ss[0]->decode_window(tq), "tree decode");
+        int32_t seq[20] = {}; int32_t tok = next[0]; int64_t pos = 5;
+        for (int i = 0; i < 5; ++i) {
+            int32_t nt = -1;
+            model::DecodeRequest q;
+            q.tokens = &tok; q.n_tokens = 1; q.pos = pos; q.next_token = &nt;
+            need(ss[1]->decode_window(q), "seq decode");
+            seq[i] = tok;
+            tok = nt; ++pos;
+        }
+        std::printf("  branched tree: acc=%d out=", acc);
+        for (int i = 0; i <= acc; ++i) std::printf("%d,", rt[i]);
+        std::printf(" bonus=%d (plain next=%d)\n", bonus, tok);
+        bool ok = (acc == 4);
+        for (int i = 0; i <= acc; ++i) ok = ok && rt[i] == (i + 1 < 5 ? seq[i + 1] : tok);
+        check(ok, "branched tree verify accepts the greedy path");
+        int32_t ids2[2][16] = {}; float c2[2][16] = {}; int n2[2] = {};
+        for (int k = 0; k < 2; ++k) {
+            need(ss[k]->draft_begin(bonus, 10, 15), "draft_begin after branched");
+            need(ss[k]->draft_end(ids2[k], c2[k], 15, n2[k], {}), "draft_end after branched");
+        }
+        bool dok = n2[0] == n2[1];
+        for (int i = 0; i < n2[0] && i < 15; ++i) dok = dok && ids2[0][i] == ids2[1][i];
+        std::printf("  after branched tree: first=%d vs plain %d\n", ids2[0][0], ids2[1][0]);
+        check(dok, "draft block after branched tree verify equals plain sequential");
+    }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

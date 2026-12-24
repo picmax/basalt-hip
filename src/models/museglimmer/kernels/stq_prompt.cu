@@ -466,9 +466,9 @@ __global__ void __launch_bounds__(256, 2) stq_prompt_gemm_hip_kernel(PromptGemmA
     };
 
     hp_f32x8 rh[2];
-    hp_f32x8 c[2];
+    hp_f32x8 c[2][2];
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) { rh[mt] = {}; c[mt] = {}; }
+    for (int mt = 0; mt < 2; ++mt) { rh[mt] = {}; c[mt][0] = {}; c[mt][1] = {}; }
 
     StageReg cur;
     fetch_stage(0, cur);
@@ -500,7 +500,7 @@ __global__ void __launch_bounds__(256, 2) stq_prompt_gemm_hip_kernel(PromptGemmA
         if (st + 1 < n_stages) fetch_stage(st + 1, nxt);
         if ((st & 1) == 0) {
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) c[mt] = {};
+            for (int mt = 0; mt < 2; ++mt) { c[mt][0] = {}; c[mt][1] = {}; }
         }
         {
             const int rowW = wn * 16 + l16;
@@ -512,7 +512,7 @@ __global__ void __launch_bounds__(256, 2) stq_prompt_gemm_hip_kernel(PromptGemmA
                 for (int mt = 0; mt < 2; ++mt) {
                     const int rowA = wm * 32 + mt * 16 + l16;
                     const hp_f16x8 avec = *reinterpret_cast<const hp_f16x8*>(&sA[rowA][hp_swz8(rowA, chunk)]);
-                    c[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvec, c[mt]);
+                    c[mt][ks & 1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvec, c[mt][ks & 1]);
                 }
             }
         }
@@ -527,7 +527,7 @@ __global__ void __launch_bounds__(256, 2) stq_prompt_gemm_hip_kernel(PromptGemmA
 #pragma unroll
                 for (int q = 0; q < 8; ++q) iv[q] = __ldg(inv_b + min(tok + q, a.M - 1));
 #pragma unroll
-                for (int q = 0; q < 8; ++q) rh[mt][q] = fmaf(c[mt][q], iv[q], rh[mt][q]);
+                for (int q = 0; q < 8; ++q) rh[mt][q] = fmaf(c[mt][0][q] + c[mt][1][q], iv[q], rh[mt][q]);
             }
         }
         if (st + 1 < n_stages) cur = nxt;
@@ -608,8 +608,17 @@ void launch_prompt_gemm_t(const PromptGemmArgs& a, cudaStream_t st) {
         const dim3 blk_hip(256);
         switch (a.n) {
             case 40: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<40>>, grd, blk_hip, 0, st, a); break;
+            case 42: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<42>>, grd, blk_hip, 0, st, a); break;
+            case 44: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<44>>, grd, blk_hip, 0, st, a); break;
+            case 46: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<46>>, grd, blk_hip, 0, st, a); break;
             case 48: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<48>>, grd, blk_hip, 0, st, a); break;
+            case 50: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<50>>, grd, blk_hip, 0, st, a); break;
+            case 52: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<52>>, grd, blk_hip, 0, st, a); break;
+            case 54: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<54>>, grd, blk_hip, 0, st, a); break;
             case 56: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<56>>, grd, blk_hip, 0, st, a); break;
+            case 58: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<58>>, grd, blk_hip, 0, st, a); break;
+            case 60: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<60>>, grd, blk_hip, 0, st, a); break;
+            case 62: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<62>>, grd, blk_hip, 0, st, a); break;
             case 64: bk::launch_pdl(stq_prompt_gemm_hip_kernel<StaticPromptPolicy<64>>, grd, blk_hip, 0, st, a); break;
             default:
                 if (a.n <= 42) bk::launch_pdl(stq_prompt_gemm_hip_kernel<DynPromptPolicy<1>>, grd, blk_hip, 0, st, a);

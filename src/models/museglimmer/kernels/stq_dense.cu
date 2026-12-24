@@ -319,9 +319,9 @@ __global__ void __launch_bounds__(32 * kDecodeWarps, 6) stq_dense_t8_kernel(Dens
 // SIMT decode GEMM for T <= 8: no tensor cores (T is tiny, so WMMA would pad to 16 tokens and waste 16x), no
 // shared weight staging (trellis words are read once per lane window, L2/L1 broadcast). Same block/warp/part
 // layout and K-block partition as t8_stage so the output matches bit-for-bit-ish and the later stages are unchanged.
-template<class Policy>
+template<class Policy, int NT>
 __device__ __forceinline__ void simt_stage(const DenseRowsArgs& a, unsigned bx, int warp, int lane,
-                                           float (*part)[kDecodeWarps][8][16]) {
+                                           float (*part)[kDecodeWarps][NT][16]) {
     using LW = typename Policy::LW;
     const int pbands = a.rows / 32, m = (int) bx / pbands, pb = (int) bx % pbands;
     const int n = Policy::rate_n(a, m);
@@ -336,32 +336,32 @@ __device__ __forceinline__ void simt_stage(const DenseRowsArgs& a, unsigned bx, 
     const int g = lane >> 2, t = lane & 3;   // fragment lane mapping
     const uint32_t* hi_words = reinterpret_cast<const uint32_t*>(a.hi);
     const int T = a.T;
-    const int toff = (int) blockIdx.y * 8;
-    const int Tg = min(8, T - toff);
+    const int toff = (int) blockIdx.y * NT;
+    const int Tg = min(NT, T - toff);
     if (Tg <= 0) return;
 
     bk::pdl_wait();
-    float rh[2][2][8];
+    float rh[2][2][NT];
 #pragma unroll
     for (int bnd = 0; bnd < 2; ++bnd)
 #pragma unroll
         for (int rs = 0; rs < 2; ++rs)
 #pragma unroll
-            for (int c = 0; c < 8; ++c) rh[bnd][rs][c] = 0.f;
+            for (int c = 0; c < NT; ++c) rh[bnd][rs][c] = 0.f;
 
 #pragma unroll 1
     for (int b = b0; b < b1; ++b) {
-        float dh[2][2][8];
+        float dh[2][2][NT];
 #pragma unroll
         for (int bnd = 0; bnd < 2; ++bnd)
 #pragma unroll
             for (int rs = 0; rs < 2; ++rs)
 #pragma unroll
-                for (int c = 0; c < 8; ++c) dh[bnd][rs][c] = 0.f;
+                for (int c = 0; c < NT; ++c) dh[bnd][rs][c] = 0.f;
 #pragma unroll 1
         for (int kk = 0; kk < 8; ++kk) {
             const int kt = b * 8 + kk;
-            float2 act0[8], act1[8];
+            float2 act0[NT], act1[NT];
             for (int c = 0; c < Tg; ++c) {
                 const size_t base = (((size_t) m * (size_t) kt_n + (size_t) kt) * (size_t) T + (size_t) (toff + c)) * 8u;
                 const __half2 h0 = *reinterpret_cast<const __half2*>(hi_words + base + 2 * t);
@@ -420,10 +420,10 @@ __device__ __forceinline__ void simt_stage(const DenseRowsArgs& a, unsigned bx, 
     }
 }
 
-template<class Policy>
-__global__ void __launch_bounds__(32 * kDecodeWarps, 6) stq_dense_simt_kernel(DenseRowsArgs a) {
-    __shared__ float part[2][kDecodeWarps][8][16];
-    simt_stage<Policy>(a, blockIdx.x, threadIdx.x >> 5, threadIdx.x & 31, part);
+template<class Policy, int NT>
+__global__ void __launch_bounds__(32 * kDecodeWarps, NT == 1 ? 16 : 6) stq_dense_simt_kernel(DenseRowsArgs a) {
+    __shared__ float part[2][kDecodeWarps][NT][16];
+    simt_stage<Policy, NT>(a, blockIdx.x, threadIdx.x >> 5, threadIdx.x & 31, part);
 }
 #endif
 
@@ -481,10 +481,12 @@ using wd_f16x8 = _Float16 __attribute__((ext_vector_type(8)));
 using wd_f32x8 = float __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ int wd_swz8(int row, int chunk) { return (chunk ^ (row & 7)) << 3; }
 
-template <class Policy>
-__global__ void __launch_bounds__(256, 2) stq_dense_wmma_kernel(DenseRowsArgs a) {
+template <class Policy, int BM>
+__global__ void __launch_bounds__((BM == 16 ? 128 : 256), 2) stq_dense_wmma_kernel(DenseRowsArgs a, int force_mat) {
     using LW = typename Policy::LW;
-    constexpr int BM = 64, BN = 64, BK = 64;
+    constexpr int BN = 64, BK = 64;
+    constexpr int WQ = BM == 16 ? 4 : 2;
+    constexpr int MT = BM == 16 ? 1 : 2;
     __shared__ __align__(16) uint16_t sA[BM][BK];
     __shared__ __align__(16) uint16_t sW[BN][BK];
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -494,12 +496,13 @@ __global__ void __launch_bounds__(256, 2) stq_dense_wmma_kernel(DenseRowsArgs a)
     const LW lw = Policy::make(lane, n);
     const int kt_n = a.K / 16, nb = a.K / 128;
     const int n_tiles = a.rows / 64;
-    const int mat = (int) blockIdx.x / n_tiles;
-    const int block_n = (int) blockIdx.x % n_tiles;
+    const int mat = force_mat >= 0 ? force_mat : (int) blockIdx.x / n_tiles;
+    const int block_n = force_mat >= 0 ? (int) blockIdx.x : (int) blockIdx.x % n_tiles;
     const int m0 = (int) blockIdx.y * BM;
     const uint32_t* wbase = (mat == 0 ? a.w0 : a.w1);
     const int pb_base = 2 * block_n;
-    const int wm = warp >> 2, wn = warp & 3;
+    const int wm = BM == 16 ? 0 : (warp >> 2);
+    const int wn = BM == 16 ? warp : (warp & 3);
     const int l16 = lane & 15, hi_l = lane >> 4;
     const int g = lane >> 2, t = lane & 3;
     const int rr = tid >> 2, part = tid & 3;
@@ -508,9 +511,9 @@ __global__ void __launch_bounds__(256, 2) stq_dense_wmma_kernel(DenseRowsArgs a)
     float* om = a.out + (size_t) mat * (size_t) a.T * (size_t) a.rows;
     const int n_stages = a.K / BK;
 
-    struct StageReg { uint4 act[2]; uint32_t ww[2][4]; };
+    struct StageReg { uint4 act[2]; uint32_t ww[WQ][4]; };
     auto fetch_stage = [&](int st, StageReg& r) {
-        {
+        if (rr < BM) {
             uint4 A = make_uint4(0, 0, 0, 0), B = make_uint4(0, 0, 0, 0);
             if (tok_row < a.T) {
                 const int kt = st * 4 + part;
@@ -523,8 +526,8 @@ __global__ void __launch_bounds__(256, 2) stq_dense_wmma_kernel(DenseRowsArgs a)
             r.act[1] = B;
         }
 #pragma unroll
-        for (int q = 0; q < 2; ++q) {
-            const int tile = warp * 2 + q;
+        for (int q = 0; q < WQ; ++q) {
+            const int tile = warp * WQ + q;
             const int band_local = tile >> 2;
             const int kt_local = tile & 3;
             const int kt_global = st * 4 + kt_local;
@@ -537,21 +540,21 @@ __global__ void __launch_bounds__(256, 2) stq_dense_wmma_kernel(DenseRowsArgs a)
         }
     };
 
-    wd_f32x8 rh[2], c[2];
+    wd_f32x8 rh[MT], c[MT];
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) { rh[mt] = {}; c[mt] = {}; }
+    for (int mt = 0; mt < MT; ++mt) { rh[mt] = {}; c[mt] = {}; }
     StageReg cur;
     fetch_stage(0, cur);
 #pragma unroll 1
     for (int st = 0; st < n_stages; ++st) {
-        {
+        if (rr < BM) {
             const uint4 A = cur.act[0], B = cur.act[1];
             *reinterpret_cast<uint4*>(&sA[rr][wd_swz8(rr, 2 * part)]) = make_uint4(A.x, A.z, B.x, B.z);
             *reinterpret_cast<uint4*>(&sA[rr][wd_swz8(rr, 2 * part + 1)]) = make_uint4(A.y, A.w, B.y, B.w);
         }
 #pragma unroll
-        for (int q = 0; q < 2; ++q) {
-            const int tile = warp * 2 + q;
+        for (int q = 0; q < WQ; ++q) {
+            const int tile = warp * WQ + q;
             const int band_local = tile >> 2;
             const int kt_local = tile & 3;
             uint32_t wv[LW::NW], af[4];
@@ -569,7 +572,7 @@ __global__ void __launch_bounds__(256, 2) stq_dense_wmma_kernel(DenseRowsArgs a)
         if (st + 1 < n_stages) fetch_stage(st + 1, nxt);
         if ((st & 1) == 0) {
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) c[mt] = {};
+            for (int mt = 0; mt < MT; ++mt) c[mt] = {};
         }
         {
             const int rowW = wn * 16 + l16;
@@ -578,7 +581,7 @@ __global__ void __launch_bounds__(256, 2) stq_dense_wmma_kernel(DenseRowsArgs a)
                 const int chunk = ks * 2 + hi_l;
                 const wd_f16x8 bvec = *reinterpret_cast<const wd_f16x8*>(&sW[rowW][wd_swz8(rowW, chunk)]);
 #pragma unroll
-                for (int mt = 0; mt < 2; ++mt) {
+                for (int mt = 0; mt < MT; ++mt) {
                     const int rowA = wm * 32 + mt * 16 + l16;
                     const wd_f16x8 avec = *reinterpret_cast<const wd_f16x8*>(&sA[rowA][wd_swz8(rowA, chunk)]);
                     c[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvec, c[mt]);
@@ -590,7 +593,7 @@ __global__ void __launch_bounds__(256, 2) stq_dense_wmma_kernel(DenseRowsArgs a)
             const int b128 = st >> 1;
             const float* inv_b = a.inv + ((size_t) mat * (size_t) nb + (size_t) b128) * (size_t) a.T;
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
+            for (int mt = 0; mt < MT; ++mt) {
                 const int tok = m0 + wm * 32 + mt * 16 + hi_l * 8;
                 float iv[8];
 #pragma unroll
@@ -604,7 +607,7 @@ __global__ void __launch_bounds__(256, 2) stq_dense_wmma_kernel(DenseRowsArgs a)
 
     const int row_out = block_n * 64 + wn * 16 + l16;
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
+    for (int mt = 0; mt < MT; ++mt) {
         const int tok0 = m0 + wm * 32 + mt * 16 + hi_l * 8;
 #pragma unroll
         for (int q = 0; q < 8; ++q) {
@@ -615,30 +618,52 @@ __global__ void __launch_bounds__(256, 2) stq_dense_wmma_kernel(DenseRowsArgs a)
 }
 
 template <class Policy>
-void stq_dense_wmma_launch_impl(const DenseRowsArgs& a, cudaStream_t st) {
-    const dim3 grd((unsigned) (a.n_mat * (a.rows / 64)), (unsigned) ((a.T + 63) / 64));
-    stq_dense_wmma_kernel<Policy><<<grd, 256, 0, st>>>(a);
+void stq_dense_wmma_launch_impl(const DenseRowsArgs& a, int force_mat, unsigned gx, cudaStream_t st) {
+    if (a.T <= 16) {
+        const dim3 grd(gx, (unsigned) ((a.T + 15) / 16));
+        stq_dense_wmma_kernel<Policy, 16><<<grd, 128, 0, st>>>(a, force_mat);
+    } else {
+        const dim3 grd(gx, (unsigned) ((a.T + 63) / 64));
+        stq_dense_wmma_kernel<Policy, 64><<<grd, 256, 0, st>>>(a, force_mat);
+    }
+}
+
+inline void stq_dense_wmma_dispatch(const DenseRowsArgs& a, int force_mat, unsigned gx, cudaStream_t st) {
+    switch (a.n) {
+        case 40: stq_dense_wmma_launch_impl<StaticDecodePolicy<40>>(a, force_mat, gx, st); break;
+        case 46: stq_dense_wmma_launch_impl<StaticDecodePolicy<46>>(a, force_mat, gx, st); break;
+        case 48: stq_dense_wmma_launch_impl<StaticDecodePolicy<48>>(a, force_mat, gx, st); break;
+        case 50: stq_dense_wmma_launch_impl<StaticDecodePolicy<50>>(a, force_mat, gx, st); break;
+        case 52: stq_dense_wmma_launch_impl<StaticDecodePolicy<52>>(a, force_mat, gx, st); break;
+        case 54: stq_dense_wmma_launch_impl<StaticDecodePolicy<54>>(a, force_mat, gx, st); break;
+        case 56: stq_dense_wmma_launch_impl<StaticDecodePolicy<56>>(a, force_mat, gx, st); break;
+        case 58: stq_dense_wmma_launch_impl<StaticDecodePolicy<58>>(a, force_mat, gx, st); break;
+        case 60: stq_dense_wmma_launch_impl<StaticDecodePolicy<60>>(a, force_mat, gx, st); break;
+        case 62: stq_dense_wmma_launch_impl<StaticDecodePolicy<62>>(a, force_mat, gx, st); break;
+        case 64: stq_dense_wmma_launch_impl<StaticDecodePolicy<64>>(a, force_mat, gx, st); break;
+        default:
+            if (a.n <= 42) stq_dense_wmma_launch_impl<DynDecodePolicy<1>>(a, force_mat, gx, st);
+            else stq_dense_wmma_launch_impl<DynDecodePolicy<2>>(a, force_mat, gx, st);
+            break;
+    }
 }
 
 inline void launch_dense_wmma(const DenseRowsArgs& a, cudaStream_t st) {
-    if (a.n_mat == 2 && a.n != a.n1) return;   // mixed-rate dual falls back below
-    switch (a.n) {
-        case 40: stq_dense_wmma_launch_impl<StaticDecodePolicy<40>>(a, st); break;
-        case 46: stq_dense_wmma_launch_impl<StaticDecodePolicy<46>>(a, st); break;
-        case 48: stq_dense_wmma_launch_impl<StaticDecodePolicy<48>>(a, st); break;
-        case 50: stq_dense_wmma_launch_impl<StaticDecodePolicy<50>>(a, st); break;
-        case 52: stq_dense_wmma_launch_impl<StaticDecodePolicy<52>>(a, st); break;
-        case 54: stq_dense_wmma_launch_impl<StaticDecodePolicy<54>>(a, st); break;
-        case 56: stq_dense_wmma_launch_impl<StaticDecodePolicy<56>>(a, st); break;
-        case 58: stq_dense_wmma_launch_impl<StaticDecodePolicy<58>>(a, st); break;
-        case 60: stq_dense_wmma_launch_impl<StaticDecodePolicy<60>>(a, st); break;
-        case 62: stq_dense_wmma_launch_impl<StaticDecodePolicy<62>>(a, st); break;
-        case 64: stq_dense_wmma_launch_impl<StaticDecodePolicy<64>>(a, st); break;
-        default:
-            if (a.n <= 42) stq_dense_wmma_launch_impl<DynDecodePolicy<1>>(a, st);
-            else stq_dense_wmma_launch_impl<DynDecodePolicy<2>>(a, st);
-            break;
+    if (a.n_mat == 2 && a.n != a.n1) {
+        // Mixed-rate dual (gate/up): launch each matrix with its own rate.
+        for (int mi = 0; mi < 2; ++mi) {
+            DenseRowsArgs b = a;
+            b.n = mi == 0 ? a.n : a.n1;
+            b.n1 = b.n;
+            b.mult = mi == 0 ? a.mult : a.mult1;
+            b.mask0 = mi == 0 ? a.mask0 : a.mask0_1;
+            b.mask1 = mi == 0 ? a.mask1 : a.mask1_1;
+            b.n_mat = 1;
+            stq_dense_wmma_dispatch(b, mi, (unsigned) (a.rows / 64), st);
+        }
+        return;
     }
+    stq_dense_wmma_dispatch(a, -1, (unsigned) (a.n_mat * (a.rows / 64)), st);
 }
 #endif
 
@@ -670,32 +695,41 @@ void launch_rows(const DenseRowsArgs& a, cudaStream_t st) {
 #if defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__)
     static const bool simt_old = std::getenv("BASALT_STQ_T8_OLD") != nullptr;
     const bool same_rate = a.n_mat == 1 || (a.n == a.n1 && a.mult == a.mult1 && a.mask0 == a.mask0_1 && a.mask1 == a.mask1_1);
-    if (!simt_old && a.T >= 9 && same_rate && (a.rows % 64) == 0 && (a.K % 128) == 0) {
+    if (!simt_old && a.T >= 9 && (a.rows % 64) == 0 && (a.K % 128) == 0) {
         launch_dense_wmma(a, st);
         check_cuda("stq_dense_wmma");
         return;
     }
     if (!simt_old) {
         const dim3 grd_hip(grd.x, (unsigned) ((a.T + 7) / 8));
+        auto launch_policy = [&](auto policy_tag) {
+            using P = decltype(policy_tag);
+            if (a.T == 1) {
+                const dim3 g1(grd.x, 1);
+                launch_t8_grid(stq_dense_simt_kernel<P, 1>, g1, blk, st, a);
+            } else {
+                launch_t8_grid(stq_dense_simt_kernel<P, 8>, grd_hip, blk, st, a);
+            }
+        };
         if (a.n_mat == 2 && a.n != a.n1) {
-            if (a.n <= 42 && a.n1 <= 42) launch_t8_grid(stq_dense_simt_kernel<DynDecodePolicy<1>>, grd_hip, blk, st, a);
-            else launch_t8_grid(stq_dense_simt_kernel<DynDecodePolicy<2>>, grd_hip, blk, st, a);
+            if (a.n <= 42 && a.n1 <= 42) launch_policy(DynDecodePolicy<1>{});
+            else launch_policy(DynDecodePolicy<2>{});
         } else {
             switch (a.n) {
-                case 40: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<40>>, grd_hip, blk, st, a); break;
-                case 46: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<46>>, grd_hip, blk, st, a); break;
-                case 48: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<48>>, grd_hip, blk, st, a); break;
-                case 50: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<50>>, grd_hip, blk, st, a); break;
-                case 52: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<52>>, grd_hip, blk, st, a); break;
-                case 54: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<54>>, grd_hip, blk, st, a); break;
-                case 56: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<56>>, grd_hip, blk, st, a); break;
-                case 58: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<58>>, grd_hip, blk, st, a); break;
-                case 60: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<60>>, grd_hip, blk, st, a); break;
-                case 62: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<62>>, grd_hip, blk, st, a); break;
-                case 64: launch_t8_grid(stq_dense_simt_kernel<StaticDecodePolicy<64>>, grd_hip, blk, st, a); break;
+                case 40: launch_policy(StaticDecodePolicy<40>{}); break;
+                case 46: launch_policy(StaticDecodePolicy<46>{}); break;
+                case 48: launch_policy(StaticDecodePolicy<48>{}); break;
+                case 50: launch_policy(StaticDecodePolicy<50>{}); break;
+                case 52: launch_policy(StaticDecodePolicy<52>{}); break;
+                case 54: launch_policy(StaticDecodePolicy<54>{}); break;
+                case 56: launch_policy(StaticDecodePolicy<56>{}); break;
+                case 58: launch_policy(StaticDecodePolicy<58>{}); break;
+                case 60: launch_policy(StaticDecodePolicy<60>{}); break;
+                case 62: launch_policy(StaticDecodePolicy<62>{}); break;
+                case 64: launch_policy(StaticDecodePolicy<64>{}); break;
                 default:
-                    if (a.n <= 42) launch_t8_grid(stq_dense_simt_kernel<DynDecodePolicy<1>>, grd_hip, blk, st, a);
-                    else launch_t8_grid(stq_dense_simt_kernel<DynDecodePolicy<2>>, grd_hip, blk, st, a);
+                    if (a.n <= 42) launch_policy(DynDecodePolicy<1>{});
+                    else launch_policy(DynDecodePolicy<2>{});
                     break;
             }
         }

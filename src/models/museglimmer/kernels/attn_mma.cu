@@ -624,7 +624,12 @@ void launch_kf(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     static_assert(kMaxSmem <= 99 * 1024, "decode attention block fits within dynamic shared memory");
     const auto kernel = attn_mma_kernel<RG, KF>;
     const size_t smem = C::smem(kDirect, kFrag, a.tree != nullptr);
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kMaxSmem);
+#if defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__)
+    const size_t max_attr = kMaxSmem > 65536 ? C::smem(kDirect, kFrag, false) : kMaxSmem;
+#else
+    const size_t max_attr = kMaxSmem;
+#endif
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) max_attr);
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), smem, st, a, rows);
 }
 
@@ -658,7 +663,13 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
         const int e = d.kv.at.n > 0 ? d.kv.at.row0[s + 1] : rows;
         if (e - b > max_seg) max_seg = e - b;
     }
-    const int rg = max_seg > kDecRows4 && keys > 4096 ? kDecRows8 : max_seg > 1 ? kDecRows4 : 1;
+    #if defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__)
+    // gfx1201 has 64 KiB of shared memory per workgroup: an RG=8 tree stage (8 * kTile = 68 KiB) cannot launch.
+    const bool wide_ok = keys > 4096 && !d.tree;
+#else
+    const bool wide_ok = keys > 4096;
+#endif
+    const int rg = max_seg > kDecRows4 && wide_ok ? kDecRows8 : max_seg > 1 ? kDecRows4 : 1;
     int ngrp = 0;
     for (int s = 0; s < nseg; ++s) {
         const int b = d.kv.at.n > 0 ? d.kv.at.row0[s] : 0;

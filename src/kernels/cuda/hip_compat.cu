@@ -826,9 +826,19 @@ __device__ __forceinline__ uint4 wm_pack8(const float v[8]) {
     return make_uint4(w[0], w[1], w[2], w[3]);
 }
 
+__device__ __forceinline__ float wm_e2m1(uint32_t c) {
+    const uint32_t m = c & 7u;
+    const uint32_t e = m >> 1;
+    uint32_t bits = m ? ((126u + e) << 23) | ((e ? (m & 1u) : 0u) << 22) : 0u;
+    bits |= (c & 8u) << 28;
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ uint4 wm_pack8_h2(const uint32_t h[4]) { return make_uint4(h[0], h[1], h[2], h[3]); }
+
 template <int FMT>
 __device__ __forceinline__ void wm_stage_w(uint16_t* dst, const wgemm::Matrix& m, int64_t K, int bn0, int k0, int tid) {
-    for (int idx = tid; idx < 512; idx += 256) {
+    for (int idx = tid; idx < 512; idx += (int) blockDim.x) {
         const int row = idx >> 3, ch = idx & 7;
         const int wr = bn0 + row;
         const int64_t kk = (int64_t) k0 + (int64_t) ch * 8;
@@ -836,18 +846,42 @@ __device__ __forceinline__ void wm_stage_w(uint16_t* dst, const wgemm::Matrix& m
         if (wr < m.rows && kk < K) {
             if (FMT == 0) {   // Bf16 [rows][K]
                 const uint16_t* w = reinterpret_cast<const uint16_t*>(m.w);
-                for (int i = 0; i < 8; ++i)
-                    if (kk + i < K) v[i] = f32_from_bf16(w[(size_t) wr * (size_t) K + (size_t) kk + (size_t) i]);
+                const uint16_t* wrp = w + (size_t) wr * (size_t) K + (size_t) kk;
+                if (kk + 8 <= K) {
+                    const uint4 q = *reinterpret_cast<const uint4*>(wrp);
+                    const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        v[2 * j] = f32_from_bf16((uint16_t) (qw[j] & 0xffffu));
+                        v[2 * j + 1] = f32_from_bf16((uint16_t) (qw[j] >> 16));
+                    }
+                } else {
+                    for (int i = 0; i < 8; ++i)
+                        if (kk + i < K) v[i] = f32_from_bf16(wrp[i]);
+                }
             } else if (FMT == 2) {   // NVFP4 planes
                 const uint8_t* codes = m.w;
                 const uint8_t* scales = m.w + nvfp4p::scale_offset(m.rows, K);
                 const int64_t g = kk >> 4;
                 const float sc = e4m3_f(scales[nvfp4p::scale_index(wr, g, K)]);
-                for (int i = 0; i < 8; ++i) {
-                    if (kk + i >= K) break;
-                    const uint8_t byte = codes[(size_t) wr * (size_t) (K / 2) + (size_t) ((kk + i) >> 1)];
-                    const uint32_t c = (((kk + i) & 1) ? (uint32_t) (byte >> 4) : (uint32_t) (byte & 0xf));
-                    v[i] = e2m1_f(c) * sc;
+                const uint8_t* crp = codes + (size_t) wr * (size_t) (K / 2);
+                uint32_t cw = 0;
+                if (kk + 8 <= K) {
+                    cw = *reinterpret_cast<const uint32_t*>(crp + (kk >> 1));
+                } else {
+                    for (int b = 0; b < 4; ++b) {
+                        const int64_t bi = (kk >> 1) + b;
+                        if (bi < K / 2) cw |= (uint32_t) crp[bi] << (8 * b);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t byte = (cw >> (8 * j)) & 0xffu;
+                    v[2 * j] = wm_e2m1(byte & 0xfu) * sc;
+                    v[2 * j + 1] = wm_e2m1(byte >> 4) * sc;
+                }
+                if (kk + 8 > K) {
+                    for (int i = (int) (K - kk); i < 8; ++i) if (i >= 0) v[i] = 0.f;
                 }
             } else if (FMT == 1) {   // Q8 planes: int8 codes then fp16 scales per 32
                 const int8_t* codes = reinterpret_cast<const int8_t*>(m.w);
@@ -874,38 +908,50 @@ __device__ __forceinline__ float wm_row_scale(const wgemm::Matrix& m, int r) {
     return m.row_scales ? m.row_scales[r] : (m.scale ? *m.scale : 1.f);
 }
 
-template <int FMT, int EPI>
-__global__ void __launch_bounds__(256) wgemm_wmma_kernel(WmArgs a) {
-    constexpr int BM = 64, BN = 64, BK = 64;
+template <int FMT, int EPI, int BM>
+__global__ void __launch_bounds__((BM == 16 ? 128 : 256)) wgemm_wmma_kernel(WmArgs a) {
+    constexpr int BN = 64, BK = 64;
+    constexpr int MT = BM == 16 ? 1 : 2;
     __shared__ __align__(16) uint16_t sA[BM][BK];
-    __shared__ __align__(16) uint16_t sW[2][BN][BK];
+    __shared__ __align__(16) uint16_t sW[EPI == 1 ? 2 : 1][BN][BK];
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int wm = warp >> 2, wn = warp & 3;
+    const int wm = BM == 16 ? 0 : (warp >> 2), wn = BM == 16 ? warp : (warp & 3);
     const int l16 = lane & 15, hi_l = lane >> 4;
+    const int mi = EPI == 1 ? 0 : (int) blockIdx.z;
     const int bn0 = (int) blockIdx.x * BN, m0 = (int) blockIdx.y * BM;
-    const int rows = a.rows;
+    const wgemm::Matrix& m0m = a.c.m[mi];
+    const int rows = (int) m0m.rows;
+    if (bn0 >= rows) return;
     const int64_t K = a.c.K;
-    const wgemm::Matrix& m0m = a.c.m[a.mi];
-    wm_f32x8 cG[2], cU[2];
+    wm_f32x8 cG[MT], cU[MT];
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) { cG[mt] = {}; cU[mt] = {}; }
+    for (int mt = 0; mt < MT; ++mt) { cG[mt] = {}; cU[mt] = {}; }
 
     for (int64_t k0 = 0; k0 < K; k0 += BK) {
-        // activations: bf16 [T][K] -> f16 swizzled shared
-        for (int idx = tid; idx < 512; idx += 256) {
+        for (int idx = tid; idx < BM * 8; idx += (int) blockDim.x) {
             const int tok = idx >> 3, ch = idx & 7;
             const int t = m0 + tok;
             const int64_t kk = k0 + (int64_t) ch * 8;
             float v[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
             if (t < a.T && kk < K) {
                 const uint16_t* ar = a.act + (size_t) t * (size_t) K + (size_t) kk;
-                for (int i = 0; i < 8; ++i)
-                    if (kk + i < K) v[i] = f32_from_bf16(ar[i]);
+                if (kk + 8 <= K) {
+                    const uint4 q = *reinterpret_cast<const uint4*>(ar);
+                    const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        v[2 * j] = f32_from_bf16((uint16_t) (qw[j] & 0xffffu));
+                        v[2 * j + 1] = f32_from_bf16((uint16_t) (qw[j] >> 16));
+                    }
+                } else {
+                    for (int i = 0; i < 8; ++i)
+                        if (kk + i < K) v[i] = f32_from_bf16(ar[i]);
+                }
             }
             const uint4 packed = wm_pack8(v);
             *reinterpret_cast<uint4*>(&sA[tok][wm_swz8(tok, ch)]) = packed;
         }
-        wm_stage_w<FMT>(&sW[0][0][0], EPI == 1 ? a.c.m[0] : a.c.m[a.mi], K, bn0, (int) k0, tid);
+        wm_stage_w<FMT>(&sW[0][0][0], m0m, K, bn0, (int) k0, tid);
         if (EPI == 1) wm_stage_w<FMT>(&sW[1][0][0], a.c.m[1], K, bn0, (int) k0, tid);
         __syncthreads();
         const int rowW = wn * 16 + l16;
@@ -916,7 +962,7 @@ __global__ void __launch_bounds__(256) wgemm_wmma_kernel(WmArgs a) {
             wm_f16x8 bvec1;
             if (EPI == 1) bvec1 = *reinterpret_cast<const wm_f16x8*>(&sW[1][rowW][wm_swz8(rowW, chunk)]);
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
+            for (int mt = 0; mt < MT; ++mt) {
                 const int rowA = wm * 32 + mt * 16 + l16;
                 const wm_f16x8 avec = *reinterpret_cast<const wm_f16x8*>(&sA[rowA][wm_swz8(rowA, chunk)]);
                 cG[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvec, cG[mt]);
@@ -929,7 +975,7 @@ __global__ void __launch_bounds__(256) wgemm_wmma_kernel(WmArgs a) {
     const int wrow = bn0 + wn * 16 + l16;
     if (wrow >= rows) return;
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
+    for (int mt = 0; mt < MT; ++mt) {
         const int tok0 = m0 + wm * 32 + mt * 16 + hi_l * 8;
         for (int q = 0; q < 8; ++q) {
             const int tok = tok0 + q;
@@ -947,12 +993,12 @@ __global__ void __launch_bounds__(256) wgemm_wmma_kernel(WmArgs a) {
                 const wgemm::Matrix& m = m0m;
                 const float s = wm_row_scale(m, wrow);
                 const float val = cG[mt][q] * s;
-                if (EPI == 2) {   // Add
+                if (EPI == 2) {
                     if (m.y) m.y[(size_t) tok * (size_t) m.ld_y + (size_t) wrow] += val;
-                } else if (EPI == 3) {   // AddBf16
+                } else if (EPI == 3) {
                     if (m.y16) m.y16[(size_t) tok * (size_t) m.ld_y + (size_t) wrow] =
                         bf16_from_f32(f32_from_bf16(m.y16[(size_t) tok * (size_t) m.ld_y + (size_t) wrow]) + val);
-                } else {   // Store
+                } else {
                     if (m.y) m.y[(size_t) tok * (size_t) m.ld_y + (size_t) wrow] = val;
                     else if (m.y16) m.y16[(size_t) tok * (size_t) m.ld_y + (size_t) wrow] = bf16_from_f32(val);
                 }
@@ -961,17 +1007,36 @@ __global__ void __launch_bounds__(256) wgemm_wmma_kernel(WmArgs a) {
     }
 }
 
+template <int FMT, int EPI, int BM>
+void wm_launch_epi(const WmArgs& a, unsigned gx, unsigned nmat, cudaStream_t st) {
+    const dim3 grd(gx, (unsigned) ((a.T + BM - 1) / BM), EPI == 1 ? 1u : nmat);
+    wgemm_wmma_kernel<FMT, EPI, BM><<<grd, (BM == 16 ? 128 : 256), 0, st>>>(a);
+}
+
 template <int FMT>
 void wm_launch_fmt(const WmArgs& a, cudaStream_t st) {
-    const int rows = a.rows;
-    const dim3 grd((unsigned) ((rows + 63) / 64), (unsigned) ((a.T + 63) / 64));
-    switch (a.c.epi) {
-        case wgemm::Epilogue::Store: wgemm_wmma_kernel<FMT, 0><<<grd, 256, 0, st>>>(a); break;
-        case wgemm::Epilogue::SwiGLU: wgemm_wmma_kernel<FMT, 1><<<grd, 256, 0, st>>>(a); break;
-        case wgemm::Epilogue::Add: wgemm_wmma_kernel<FMT, 2><<<grd, 256, 0, st>>>(a); break;
-        case wgemm::Epilogue::AddBf16: wgemm_wmma_kernel<FMT, 3><<<grd, 256, 0, st>>>(a); break;
+    int maxrows = 0;
+    const int nmat = a.c.epi == wgemm::Epilogue::SwiGLU ? 1 : (a.c.n > 0 ? a.c.n : 1);
+    if (a.c.epi == wgemm::Epilogue::SwiGLU) maxrows = (int) a.c.m[0].rows;
+    else for (int i = 0; i < nmat; ++i) maxrows = std::max(maxrows, (int) a.c.m[i].rows);
+    const unsigned gx = (unsigned) ((maxrows + 63) / 64), nm = (unsigned) nmat;
+    if (a.T <= 16) {
+        switch (a.c.epi) {
+            case wgemm::Epilogue::Store: wm_launch_epi<FMT, 0, 16>(a, gx, nm, st); break;
+            case wgemm::Epilogue::SwiGLU: wm_launch_epi<FMT, 1, 16>(a, gx, nm, st); break;
+            case wgemm::Epilogue::Add: wm_launch_epi<FMT, 2, 16>(a, gx, nm, st); break;
+            case wgemm::Epilogue::AddBf16: wm_launch_epi<FMT, 3, 16>(a, gx, nm, st); break;
+        }
+    } else {
+        switch (a.c.epi) {
+            case wgemm::Epilogue::Store: wm_launch_epi<FMT, 0, 64>(a, gx, nm, st); break;
+            case wgemm::Epilogue::SwiGLU: wm_launch_epi<FMT, 1, 64>(a, gx, nm, st); break;
+            case wgemm::Epilogue::Add: wm_launch_epi<FMT, 2, 64>(a, gx, nm, st); break;
+            case wgemm::Epilogue::AddBf16: wm_launch_epi<FMT, 3, 64>(a, gx, nm, st); break;
+        }
     }
 }
+
 #endif
 
 void gemm(const Call& c, const void* act, int T, const Workspace&, void* stream) {
@@ -979,18 +1044,13 @@ void gemm(const Call& c, const void* act, int T, const Workspace&, void* stream)
 #if defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__)
     static const bool scalar = std::getenv("BASALT_WGEMM_SCALAR") != nullptr;
     if (!scalar) {
-        const int nmat = c.epi == Epilogue::SwiGLU ? 1 : (c.n > 0 ? c.n : 1);
         const int fmt = c.fmt == Format::Bf16 ? 0 : c.fmt == Format::Q8 ? 1 : c.fmt == Format::Nvfp4 ? 2 : 3;
-        for (int mi = 0; mi < nmat; ++mi) {
-            const Matrix& m = c.m[mi];
-            if (c.epi != Epilogue::SwiGLU && !m.y && !m.y16) continue;
-            WmArgs a{c, static_cast<const uint16_t*>(act), T, mi, (int) m.rows};
-            const cudaStream_t st = (cudaStream_t) stream;
-            if (fmt == 0) wm_launch_fmt<0>(a, st);
-            else if (fmt == 1) wm_launch_fmt<1>(a, st);
-            else if (fmt == 2) wm_launch_fmt<2>(a, st);
-            else wm_launch_fmt<3>(a, st);
-        }
+        WmArgs a{c, static_cast<const uint16_t*>(act), T, 0, (int) c.m[0].rows};
+        const cudaStream_t st = (cudaStream_t) stream;
+        if (fmt == 0) wm_launch_fmt<0>(a, st);
+        else if (fmt == 1) wm_launch_fmt<1>(a, st);
+        else if (fmt == 2) wm_launch_fmt<2>(a, st);
+        else wm_launch_fmt<3>(a, st);
         ck("wgemm::gemm");
         return;
     }

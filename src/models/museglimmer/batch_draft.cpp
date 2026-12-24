@@ -28,9 +28,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     const DraftGeometry& dg = w.g;
     const int E = g_.n_embd;
     const int64_t V = g_.n_vocab;
-    // HIP: the tree verify path corrupts the drafter context after the first branch (acceptance 17/195 vs 42% for the path);
-    // draft a path until the tree verifier is fixed.
-    const bool tree = false;
+    const bool tree = count == 1 && !m_.cut().split();
     // A batch's blocks have the rows its longest ask needs, an even number: eight slots that verify 4 drafts each take one pass
     // of 48 rows, not two of 64. The drafter keeps nearly all of its accepted length at a shorter block than it was trained on
     // (DFlash, arXiv 2602.06036, table 8); the drafts change, never the output.
