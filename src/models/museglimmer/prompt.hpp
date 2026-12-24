@@ -91,6 +91,8 @@ private:
     /// Layer l's MLP of the rows in x_ into mlp_ with an adapter's steps on it, a slice of rows at a time.
     void adapted_mlp(int l, int rows, int adapter, cudaStream_t st);
     bool mlp_predecoded(int l, int rows, float* y, int64_t ld_y, cudaStream_t st);
+    bool qkv_predecoded(int l, int rows, cudaStream_t st);
+    bool o_predecoded(int l, int rows, float* y, int64_t ld_y, cudaStream_t st);
     bool ensure_mlp_bufs(int rows, int E, int F);
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
     void project_tap(int j, int rows, float* sum, cudaStream_t st);

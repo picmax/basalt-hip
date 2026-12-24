@@ -351,6 +351,55 @@ bool PromptPath::ensure_mlp_bufs(int rows, int E, int F) {
     return true;
 }
 
+bool PromptPath::qkv_predecoded(int l, int rows, cudaStream_t st) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    const LayerWeights& w = m.layer(l);
+    if (!w.stq_qgkv.blob || m.cut().split() || blas_ == nullptr) return false;
+    const int E = g.n_embd;
+    const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd;
+    if ((E % 128) != 0 || (QG % 128) != 0) return false;
+    if (!ensure_mlp_bufs(rows, E, g.n_ff)) return false;
+    const StqDenseMat& mq = dense_of(w.stq_qgkv);
+    stq_prompt_decode_f16(mq, mlp_w0_, st);
+    stq_prompt_had_f16(tmp_, mq.suh, mlp_a0_, rows, E, st);
+    const cublasHandle_t h = (cublasHandle_t) blas_;
+    cublasSetStream(h, st);
+    cublasSetPointerMode(h, CUBLAS_POINTER_MODE_HOST);
+    static const float kOne = 1.f, kZero = 0.f;
+    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) QG, rows, E, &kOne, mlp_w0_,
+                                          CUDA_R_16F, E, mlp_a0_, CUDA_R_16F, E, &kZero, qg_, CUDA_R_32F, (int) QG,
+                                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);
+    if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer qkv gemm " + std::to_string((int) e));
+    stq_prompt_out_had_svh(qg_, mq.svh, rows, (int) QG, QG, st);
+    return true;
+}
+
+bool PromptPath::o_predecoded(int l, int rows, float* y, int64_t ld_y, cudaStream_t st) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    const LayerWeights& w = m.layer(l);
+    if (!w.stq_o.blob || m.cut().split() || blas_ == nullptr) return false;
+    const int E = g.n_embd, K = (int) ((int64_t) g.n_head * g.hd);
+    if ((E % 128) != 0 || (K % 128) != 0) return false;
+    if (!ensure_mlp_bufs(rows, E, g.n_ff)) return false;
+    const StqDenseMat& mo = dense_of(w.stq_o);
+    stq_prompt_decode_f16(mo, mlp_w0_, st);
+    stq_prompt_had_f16(att_, mo.suh, mlp_a0_, rows, K, st);
+    const cublasHandle_t h = (cublasHandle_t) blas_;
+    cublasSetStream(h, st);
+    cublasSetPointerMode(h, CUBLAS_POINTER_MODE_HOST);
+    static const float kOne = 1.f, kZero = 0.f;
+    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, E, rows, K, &kOne, mlp_w0_, CUDA_R_16F, K,
+                                          mlp_a0_, CUDA_R_16F, K, &kZero, y, CUDA_R_32F, (int) ld_y,
+                                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);
+    if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer o gemm " + std::to_string((int) e));
+    stq_prompt_out_had_svh(y, mo.svh, rows, E, ld_y, st);
+    return true;
+}
+
 bool PromptPath::mlp_predecoded(int l, int rows, float* y, int64_t ld_y, cudaStream_t st) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
@@ -556,8 +605,11 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             mx::Product p = one(w.qgkv, mxa_);
             p.dst = qg_, p.ld_dst = QG;
             mx::run(p, st);
-        } else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
-        else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        } else if (w.stq_qgkv.blob) {
+            static const bool old_mlp = std::getenv("BASALT_MLP_OLD") != nullptr;
+            if (old_mlp || rows < 384 || !qkv_predecoded(l, rows, st))
+                stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
+        } else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
         pmark(1);
         if (has(l, {At::Q, At::Gate, At::K, At::V})) {   // the projections' input again, not rounded to FP4
             stq_rms_norm_f32(x_, w.attn_norm, g.rms_eps, rows, E, tmp_, st);
@@ -619,7 +671,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             p.dst = out, p.ld_dst = E;
             mx::run(p, st);
         } else if (w.stq_o.blob) {
-            stq_prompt_gemm(dense_of(w.stq_o), att_, false, out, E, rows, stq_, st);
+            static const bool old_mlp2 = std::getenv("BASALT_MLP_OLD") != nullptr;
+            if (old_mlp2 || rows < 384 || !o_predecoded(l, rows, out, E, st))
+                stq_prompt_gemm(dense_of(w.stq_o), att_, false, out, E, rows, stq_, st);
         } else {
             fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
             fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, out, E, false, st);
