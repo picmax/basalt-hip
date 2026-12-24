@@ -194,7 +194,12 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     std::printf("%s: max abs error %.3g, relative rms %.3g\n", name, max_err, rel);
     if (decode)
         std::printf("max relative error %.3g at reference %.6g, output %.6g\n", max_relative, worst_ref, worst_out);
-    check(rel < 2e-3 && max_err < 2e-2, name);
+    {
+        const bool fp8 = !(std::getenv("BASALT_ATTN_F16") && std::atoi(std::getenv("BASALT_ATTN_F16")) != 0) &&
+                         !(std::getenv("BASALT_ATTN_FP8") && std::atoi(std::getenv("BASALT_ATTN_FP8")) == 0);
+        const double tol_rel = fp8 ? 0.12 : 2e-3, tol_abs = fp8 ? 0.8 : 2e-2;
+        check(rel < tol_rel && max_err < tol_abs, name);
+    }
     check(std::equal(out.begin(), out.end(), again.begin(), [](float x, float y) { return std::memcmp(&x, &y, 4) == 0; }),
           "the same bits on a second call");
     // Recompute the last position alone with the same prefix and ring contents.
