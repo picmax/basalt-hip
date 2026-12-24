@@ -665,6 +665,44 @@ void f32_rows_dot(const float*, const float*, float*, int64_t, int64_t, int64_t,
 
 // ---- public: sampler -----------------------------------------------------------------------------------------------
 
+// Greedy sampler, one block per row in a single launch (the per-row loop used to serialize 16 launches per
+// verify window). Same row_logit / reductions as sample_row_kernel's greedy branch so picks are identical.
+__global__ void __launch_bounds__(256) sample_greedy_batch_kernel(const float* logits, int n_vocab, const int* history,
+                                                                  int history_len, SamplerParams p, int* out, int n_rows) {
+    const int row = (int) blockIdx.x, tid = (int) threadIdx.x, nt = (int) blockDim.x;
+    if (row >= n_rows) return;
+    const int* hist_row = history ? history + (size_t) row * history_len : nullptr;
+    const float* lr = logits + (size_t) row * n_vocab;
+    __shared__ float sred[32];
+    __shared__ float smax;
+    float best = -INFINITY;
+    int bi = 0;
+    for (int v = tid; v < n_vocab; v += nt) {
+        const float l = row_logit(lr, hist_row, history_len, history, p, v);
+        if (l > best || (l == best && v < bi)) best = l, bi = v;
+    }
+    float mx = best;
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if ((tid & 31) == 0) sred[tid >> 5] = mx;
+    __syncthreads();
+    if (tid == 0) {
+        float m2 = -INFINITY;
+        for (int i = 0; i < (nt >> 5); ++i) m2 = fmaxf(m2, sred[i]);
+        smax = m2;
+    }
+    __syncthreads();
+    int cand = (best == smax) ? bi : n_vocab;
+    int mn = cand;
+    for (int o = 16; o > 0; o >>= 1) mn = min(mn, __shfl_xor_sync(0xffffffffu, mn, o));
+    if ((tid & 31) == 0) reinterpret_cast<int*>(sred)[tid >> 5] = mn;
+    __syncthreads();
+    if (tid == 0) {
+        int b = n_vocab;
+        for (int i = 0; i < (nt >> 5); ++i) b = min(b, reinterpret_cast<int*>(sred)[i]);
+        out[row] = b;
+    }
+}
+
 // Fast one-block-per-row narrow sampler: histogram-selects the top-k logits in two 12-bit radix passes over
 // the vocabulary (instead of the 64 full-vocabulary scans the generic row kernel does), then sorts and draws.
 static inline bool sample_fast_eligible(const SamplerParams& p, int list_len) {
@@ -829,6 +867,12 @@ __global__ void __launch_bounds__(256) sample_fast_kernel(const float* logits, i
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream) {
     if (n_tokens <= 0) return;
+    if (p.greedy || p.temperature <= 0.f) {
+        sample_greedy_batch_kernel<<<dim3((unsigned) n_tokens), 256, 0, (cudaStream_t) stream>>>(logits, n_vocab, history,
+                                                                                                history_len, p, out, n_tokens);
+        ck("sample_tokens_greedy");
+        return;
+    }
     const int list_len = (p.top_k > 0 && p.top_k < n_vocab) ? p.top_k : n_vocab;
     if (sample_fast_eligible(p, list_len)) {
         sample_fast_kernel<<<dim3((unsigned) n_tokens), 256, 0, (cudaStream_t) stream>>>(logits, n_vocab, p, out,
@@ -966,7 +1010,16 @@ void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, v
 }
 
 void plan_device(int) {}
-void workspace_need(const Call&, std::size_t& partial_floats, std::size_t& tickets) { partial_floats = tickets = 0; }
+static bool wm_streamk_eligible(const Call& c);
+static void wm_streamk_plan(const Call& c, int& tiles, int& stages, int& grid, int& chunk, int& maxp);
+void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tickets) {
+    partial_floats = tickets = 0;
+    if (!wm_streamk_eligible(c)) return;
+    int tiles, stages, grid, chunk, maxp;
+    wm_streamk_plan(c, tiles, stages, grid, chunk, maxp);
+    partial_floats = (std::size_t) tiles * (std::size_t) maxp * 4096u;
+    tickets = (std::size_t) tiles;
+}
 int k_chunk(Format) { return 1; }
 
 
@@ -1249,7 +1302,7 @@ __device__ __forceinline__ void wm_nv_decode(uint16_t* dst, const WNvStage& r, i
 }
 
 template <int FMT, int EPI, int BM>
-__global__ void __launch_bounds__((BM == 16 ? 128 : 256)) wgemm_wmma_kernel(WmArgs a) {
+__global__ void __launch_bounds__((BM == 16 ? 128 : 256), (BM == 16 && EPI == 0 ? 6 : 1)) wgemm_wmma_kernel(WmArgs a) {
     constexpr int BN = 64, BK = 64;
     constexpr int MT = BM == 16 ? 1 : 2;
     __shared__ __align__(16) uint16_t sA[BM][BK];
@@ -1386,6 +1439,173 @@ __global__ void __launch_bounds__((BM == 16 ? 128 : 256)) wgemm_wmma_kernel(WmAr
     }
 }
 
+// Stream-K plan for under-filled NVFP4 Store calls (T <= 16): when the 64-row tiles are fewer than the
+// resident-CTA capacity, persistent CTAs share each tile's K stages so all CTA slots stay busy.
+static int wm_sm_count() {
+    static int n = 0;
+    if (n == 0) {
+        int v = 0;
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, 0) != cudaSuccess || v <= 0) v = 32;
+        n = v;
+    }
+    return n;
+}
+static bool wm_streamk_eligible(const wgemm::Call& c) {
+    if (std::getenv("BASALT_NO_STREAMK")) return false;
+    const int nmat = c.n > 0 ? c.n : 1;
+    if (c.fmt != wgemm::Format::Nvfp4 || c.epi != wgemm::Epilogue::Store || nmat != 1) return false;
+    const int64_t rows = c.m[0].rows;
+    if (rows <= 0 || rows % 64 != 0 || c.K <= 0 || c.K % 64 != 0) return false;
+    const int tiles = (int) (rows / 64), stages = (int) (c.K / 64);
+    if (tiles < 16 || tiles > 512 || stages < 2) return false;
+    return true;
+}
+static void wm_streamk_plan(const wgemm::Call& c, int& tiles, int& stages, int& grid, int& chunk, int& maxp) {
+    tiles = (int) (c.m[0].rows / 64);
+    stages = (int) (c.K / 64);
+    const int units = tiles * stages;
+    const int cap = wm_sm_count() * 5;
+    int P = cap < units ? cap : units;
+    chunk = (units + P - 1) / P;
+    grid = (units + chunk - 1) / chunk;
+    maxp = 1 + (stages + chunk - 1) / chunk;
+    if (maxp < 2) maxp = 2;
+}
+template <int BM>
+__global__ void __launch_bounds__(BM == 16 ? 128 : 256) wgemm_nv_streamk_kernel(WmArgs a, int tiles, int stages, int chunk,
+                                                                                int maxp, float* __restrict__ part,
+                                                                                int* __restrict__ tickets) {
+    constexpr int BN = 64, BK = 64, MT = BM == 16 ? 1 : 2;
+    constexpr int ACH = BM == 16 ? 1 : 2;
+    constexpr int kNch = BM == 16 ? 4 : 2, kNStride = BM == 16 ? 128 : 256;
+    __shared__ __align__(16) uint16_t sA[BM][BK];
+    __shared__ __align__(16) uint16_t sW[1][BN][BK];
+    __shared__ int sdone;
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wm = BM == 16 ? 0 : (warp >> 2), wn = BM == 16 ? warp : (warp & 3);
+    const int l16 = lane & 15, hi_l = lane >> 4;
+    const int K = (int) a.c.K;
+    const int units = tiles * stages;
+    const int b = (int) blockIdx.x;
+    const int start = b * chunk;
+    const int end = min(units, start + chunk);
+    const wgemm::Matrix& m0m = a.c.m[0];
+    using f32x8 = float __attribute__((ext_vector_type(8)));
+    int u = start;
+    while (u < end) {
+        const int tile = u / stages;
+        const int s0 = u % stages;
+        const int take = min(end - u, stages - s0);
+        const int s1 = s0 + take;
+        const int bn0 = tile * BN;
+        int ncoff[kNch], nsoff[kNch], nchv[kNch];
+        WNvStage wcur;
+        wm_nv_offsets<kNch>(tid, kNStride, K, bn0, ncoff, nsoff, nchv);
+        wm_nv_prefetch<kNch>(wcur, m0m, K, s0 * BK, tid, kNStride, ncoff, nsoff, nchv);
+        f32x8 cG[MT];
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) cG[mt] = {};
+        for (int st = s0; st < s1; ++st) {
+            const int k0 = st * BK;
+#pragma unroll
+            for (int ai = 0; ai < ACH; ++ai) {
+                const int idx = tid + ai * kNStride;
+                const int tok = idx >> 3, ch = idx & 7;
+                const int t = tok;
+                const int kk = k0 + ch * 8;
+                uint4 q = make_uint4(0, 0, 0, 0);
+                if (t < a.T) q = *reinterpret_cast<const uint4*>(a.act + (size_t) t * (size_t) K + (size_t) kk);
+                const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+                uint32_t hw[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const __half2 hv = __floats2half2_rn(f32_from_bf16((uint16_t) (qw[j] & 0xffffu)),
+                                                         f32_from_bf16((uint16_t) (qw[j] >> 16)));
+                    hw[j] = *reinterpret_cast<const uint32_t*>(&hv);
+                }
+                if (tok < BM) *reinterpret_cast<uint4*>(&sA[tok][wm_swz8(tok, ch)]) = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+            }
+            wm_nv_decode<kNch>(&sW[0][0][0], wcur, k0, tid, kNStride, nchv);
+            __syncthreads();
+            if (st + 1 < s1)
+                wm_nv_prefetch<kNch>(wcur, m0m, K, (st + 1) * BK, tid, kNStride, ncoff, nsoff, nchv);
+            const int rowW = wn * 16 + l16;
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int chunkk = ks * 2 + hi_l;
+                const wm_f16x8 bvec = *reinterpret_cast<const wm_f16x8*>(&sW[0][rowW][wm_swz8(rowW, chunkk)]);
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const int rowA = wm * 32 + mt * 16 + l16;
+                    const wm_f16x8 avec = *reinterpret_cast<const wm_f16x8*>(&sA[rowA][wm_swz8(rowA, chunkk)]);
+                    cG[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvec, cG[mt]);
+                }
+            }
+            __syncthreads();
+        }
+        const int rowNet = wn * 16 + l16;
+        const int wrow = bn0 + rowNet;
+        if (s0 == 0 && s1 == stages) {
+            const float sc = wm_row_scale(m0m, wrow);
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+                for (int q = 0; q < 8; ++q) {
+                    const int tok = wm * 32 + mt * 16 + hi_l * 8 + q;
+                    if (tok >= a.T) continue;
+                    const float val = cG[mt][q] * sc;
+                    if (m0m.y) m0m.y[(size_t) tok * (size_t) m0m.ld_y + (size_t) wrow] = val;
+                    else if (m0m.y16) m0m.y16[(size_t) tok * (size_t) m0m.ld_y + (size_t) wrow] = bf16_from_f32(val);
+                }
+            __syncthreads();
+        } else {
+            const int first_cta = (tile * stages) / chunk;
+            const int last_cta = (((tile + 1) * stages - 1) / chunk);
+            const int nseg = last_cta - first_cta + 1;
+            const int slot = b - first_cta;
+            float* pbuf = part + ((size_t) tile * (size_t) maxp + (size_t) slot) * 4096u;
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+                for (int q = 0; q < 8; ++q) {
+                    const int tok = wm * 32 + mt * 16 + hi_l * 8 + q;
+                    if (tok < a.T) pbuf[(size_t) tok * 64u + (size_t) rowNet] = cG[mt][q];
+                }
+            __threadfence();
+            __syncthreads();
+            if (tid == 0) {
+                const int old = atomicAdd(&tickets[tile], 1);
+                sdone = (old == nseg - 1) ? 1 : 0;
+            }
+            __syncthreads();
+            if (sdone) {
+                __threadfence();
+                const float sc = wm_row_scale(m0m, wrow);
+                const float* tbase = part + (size_t) tile * (size_t) maxp * 4096u;
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        const int tok = wm * 32 + mt * 16 + hi_l * 8 + q;
+                        if (tok >= a.T) continue;
+                        float sum = 0.f;
+                        for (int sg = 0; sg < nseg; ++sg)
+                            sum += tbase[(size_t) sg * 4096u + (size_t) tok * 64u + (size_t) rowNet];
+                        const float val = sum * sc;
+                        if (m0m.y) m0m.y[(size_t) tok * (size_t) m0m.ld_y + (size_t) wrow] = val;
+                        else if (m0m.y16) m0m.y16[(size_t) tok * (size_t) m0m.ld_y + (size_t) wrow] = bf16_from_f32(val);
+                    }
+                __syncthreads();
+                if (tid == 0) tickets[tile] = 0;
+                __syncthreads();
+            } else {
+                __syncthreads();
+            }
+        }
+        u += take;
+    }
+}
+
 template <int FMT, int EPI, int BM>
 void wm_launch_epi(const WmArgs& a, unsigned gx, unsigned nmat, cudaStream_t st) {
     const dim3 grd(gx, (unsigned) ((a.T + BM - 1) / BM), EPI == 1 ? 1u : nmat);
@@ -1418,7 +1638,7 @@ void wm_launch_fmt(const WmArgs& a, cudaStream_t st) {
 
 #endif
 
-void gemm(const Call& c, const void* act, int T, const Workspace&, void* stream) {
+void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
     if (T <= 0) return;
 #if defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__)
     static const bool scalar = std::getenv("BASALT_WGEMM_SCALAR") != nullptr;
@@ -1426,6 +1646,18 @@ void gemm(const Call& c, const void* act, int T, const Workspace&, void* stream)
         const int fmt = c.fmt == Format::Bf16 ? 0 : c.fmt == Format::Q8 ? 1 : c.fmt == Format::Nvfp4 ? 2 : 3;
         WmArgs a{c, static_cast<const uint16_t*>(act), T, 0, (int) c.m[0].rows};
         const cudaStream_t st = (cudaStream_t) stream;
+        if (fmt == 2 && T <= 64 && ws.partial != nullptr && ws.tickets != nullptr && wm_streamk_eligible(c)) {
+            int tiles, stages, grid, chunk, maxp;
+            wm_streamk_plan(c, tiles, stages, grid, chunk, maxp);
+            if (T <= 16)
+                wgemm_nv_streamk_kernel<16><<<dim3((unsigned) grid), 128, 0, st>>>(a, tiles, stages, chunk, maxp,
+                                                                                  ws.partial, ws.tickets);
+            else
+                wgemm_nv_streamk_kernel<64><<<dim3((unsigned) grid), 256, 0, st>>>(a, tiles, stages, chunk, maxp,
+                                                                                  ws.partial, ws.tickets);
+            ck("wgemm::gemm_streamk");
+            return;
+        }
         if (fmt == 0) wm_launch_fmt<0>(a, st);
         else if (fmt == 1) wm_launch_fmt<1>(a, st);
         else if (fmt == 2) wm_launch_fmt<2>(a, st);
