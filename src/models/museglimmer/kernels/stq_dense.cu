@@ -473,6 +473,175 @@ __global__ void __launch_bounds__(kHad) stq_dense_swiglu_kernel(const float* ug,
                        down_hi, down_inv, rows);
 }
 
+#if defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__)
+// Dedicated dense WMMA GEMM for T > 8: reads dense's tile-major hi[((m*K/16+kt)*T+t)*16+frag_pos] and
+// inv[((m*nb+blk)*T+t)], decodes PAIR1 tiles straight into native gfx1201 WMMA operands, folds every 128-K block
+// with inv, and writes inner_u [m][T][rows] (the caller's dense_out_stage applies svh).
+using wd_f16x8 = _Float16 __attribute__((ext_vector_type(8)));
+using wd_f32x8 = float __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ int wd_swz8(int row, int chunk) { return (chunk ^ (row & 7)) << 3; }
+
+template <class Policy>
+__global__ void __launch_bounds__(256, 2) stq_dense_wmma_kernel(DenseRowsArgs a) {
+    using LW = typename Policy::LW;
+    constexpr int BM = 64, BN = 64, BK = 64;
+    __shared__ __align__(16) uint16_t sA[BM][BK];
+    __shared__ __align__(16) uint16_t sW[BN][BK];
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int n = a.n;
+    const int W32 = n >> 1;
+    const PairParams pp{a.mult, a.mask0, a.mask1};
+    const LW lw = Policy::make(lane, n);
+    const int kt_n = a.K / 16, nb = a.K / 128;
+    const int n_tiles = a.rows / 64;
+    const int mat = (int) blockIdx.x / n_tiles;
+    const int block_n = (int) blockIdx.x % n_tiles;
+    const int m0 = (int) blockIdx.y * BM;
+    const uint32_t* wbase = (mat == 0 ? a.w0 : a.w1);
+    const int pb_base = 2 * block_n;
+    const int wm = warp >> 2, wn = warp & 3;
+    const int l16 = lane & 15, hi_l = lane >> 4;
+    const int g = lane >> 2, t = lane & 3;
+    const int rr = tid >> 2, part = tid & 3;
+    const int tok_row = m0 + rr;
+    const __half* hi_m = a.hi;   // the dense hi layout already carries the matrix index (m*(K/16)+kt)
+    float* om = a.out + (size_t) mat * (size_t) a.T * (size_t) a.rows;
+    const int n_stages = a.K / BK;
+
+    struct StageReg { uint4 act[2]; uint32_t ww[2][4]; };
+    auto fetch_stage = [&](int st, StageReg& r) {
+        {
+            uint4 A = make_uint4(0, 0, 0, 0), B = make_uint4(0, 0, 0, 0);
+            if (tok_row < a.T) {
+                const int kt = st * 4 + part;
+                const __half* p = hi_m + ((((size_t) mat * (size_t) kt_n + (size_t) kt) * (size_t) a.T +
+                                           (size_t) tok_row) * 16u);
+                A = reinterpret_cast<const uint4*>(p)[0];
+                B = reinterpret_cast<const uint4*>(p)[1];
+            }
+            r.act[0] = A;
+            r.act[1] = B;
+        }
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const int tile = warp * 2 + q;
+            const int band_local = tile >> 2;
+            const int kt_local = tile & 3;
+            const int kt_global = st * 4 + kt_local;
+            const int pb = pb_base + (band_local >> 1);
+            const int band = band_local & 1;
+            const uint32_t* band_ptr = wbase + (((size_t) pb * (size_t) kt_n + (size_t) kt_global) * (size_t) n) +
+                                       (size_t) band * (size_t) W32;
+#pragma unroll
+            for (int j = 0; j < LW::NW; ++j) r.ww[q][j] = band_ptr[lw.idx[j]];
+        }
+    };
+
+    wd_f32x8 rh[2], c[2];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) { rh[mt] = {}; c[mt] = {}; }
+    StageReg cur;
+    fetch_stage(0, cur);
+#pragma unroll 1
+    for (int st = 0; st < n_stages; ++st) {
+        {
+            const uint4 A = cur.act[0], B = cur.act[1];
+            *reinterpret_cast<uint4*>(&sA[rr][wd_swz8(rr, 2 * part)]) = make_uint4(A.x, A.z, B.x, B.z);
+            *reinterpret_cast<uint4*>(&sA[rr][wd_swz8(rr, 2 * part + 1)]) = make_uint4(A.y, A.w, B.y, B.w);
+        }
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const int tile = warp * 2 + q;
+            const int band_local = tile >> 2;
+            const int kt_local = tile & 3;
+            uint32_t wv[LW::NW], af[4];
+#pragma unroll
+            for (int j = 0; j < LW::NW; ++j) wv[j] = cur.ww[q][j];
+            Policy::frag(lw, wv, pp, af);
+            const int r0 = band_local * 16 + g, r1 = r0 + 8;
+            *reinterpret_cast<uint32_t*>(&sW[r0][wd_swz8(r0, 2 * kt_local) + 2 * t]) = af[0];
+            *reinterpret_cast<uint32_t*>(&sW[r1][wd_swz8(r1, 2 * kt_local) + 2 * t]) = af[1];
+            *reinterpret_cast<uint32_t*>(&sW[r0][wd_swz8(r0, 2 * kt_local + 1) + 2 * t]) = af[2];
+            *reinterpret_cast<uint32_t*>(&sW[r1][wd_swz8(r1, 2 * kt_local + 1) + 2 * t]) = af[3];
+        }
+        __syncthreads();
+        StageReg nxt;
+        if (st + 1 < n_stages) fetch_stage(st + 1, nxt);
+        if ((st & 1) == 0) {
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) c[mt] = {};
+        }
+        {
+            const int rowW = wn * 16 + l16;
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int chunk = ks * 2 + hi_l;
+                const wd_f16x8 bvec = *reinterpret_cast<const wd_f16x8*>(&sW[rowW][wd_swz8(rowW, chunk)]);
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    const int rowA = wm * 32 + mt * 16 + l16;
+                    const wd_f16x8 avec = *reinterpret_cast<const wd_f16x8*>(&sA[rowA][wd_swz8(rowA, chunk)]);
+                    c[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvec, c[mt]);
+                }
+            }
+        }
+        __syncthreads();
+        if ((st & 1) == 1) {
+            const int b128 = st >> 1;
+            const float* inv_b = a.inv + ((size_t) mat * (size_t) nb + (size_t) b128) * (size_t) a.T;
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const int tok = m0 + wm * 32 + mt * 16 + hi_l * 8;
+                float iv[8];
+#pragma unroll
+                for (int q = 0; q < 8; ++q) iv[q] = __ldg(inv_b + min(tok + q, a.T - 1));
+#pragma unroll
+                for (int q = 0; q < 8; ++q) rh[mt][q] = fmaf(c[mt][q], iv[q], rh[mt][q]);
+            }
+        }
+        if (st + 1 < n_stages) cur = nxt;
+    }
+
+    const int row_out = block_n * 64 + wn * 16 + l16;
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        const int tok0 = m0 + wm * 32 + mt * 16 + hi_l * 8;
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const int tok = tok0 + q;
+            if (tok < a.T) om[(size_t) tok * (size_t) a.rows + (size_t) row_out] = rh[mt][q];
+        }
+    }
+}
+
+template <class Policy>
+void stq_dense_wmma_launch_impl(const DenseRowsArgs& a, cudaStream_t st) {
+    const dim3 grd((unsigned) (a.n_mat * (a.rows / 64)), (unsigned) ((a.T + 63) / 64));
+    stq_dense_wmma_kernel<Policy><<<grd, 256, 0, st>>>(a);
+}
+
+inline void launch_dense_wmma(const DenseRowsArgs& a, cudaStream_t st) {
+    if (a.n_mat == 2 && a.n != a.n1) return;   // mixed-rate dual falls back below
+    switch (a.n) {
+        case 40: stq_dense_wmma_launch_impl<StaticDecodePolicy<40>>(a, st); break;
+        case 46: stq_dense_wmma_launch_impl<StaticDecodePolicy<46>>(a, st); break;
+        case 48: stq_dense_wmma_launch_impl<StaticDecodePolicy<48>>(a, st); break;
+        case 50: stq_dense_wmma_launch_impl<StaticDecodePolicy<50>>(a, st); break;
+        case 52: stq_dense_wmma_launch_impl<StaticDecodePolicy<52>>(a, st); break;
+        case 54: stq_dense_wmma_launch_impl<StaticDecodePolicy<54>>(a, st); break;
+        case 56: stq_dense_wmma_launch_impl<StaticDecodePolicy<56>>(a, st); break;
+        case 58: stq_dense_wmma_launch_impl<StaticDecodePolicy<58>>(a, st); break;
+        case 60: stq_dense_wmma_launch_impl<StaticDecodePolicy<60>>(a, st); break;
+        case 62: stq_dense_wmma_launch_impl<StaticDecodePolicy<62>>(a, st); break;
+        case 64: stq_dense_wmma_launch_impl<StaticDecodePolicy<64>>(a, st); break;
+        default:
+            if (a.n <= 42) stq_dense_wmma_launch_impl<DynDecodePolicy<1>>(a, st);
+            else stq_dense_wmma_launch_impl<DynDecodePolicy<2>>(a, st);
+            break;
+    }
+}
+#endif
+
 template<class Kernel>
 void launch_t8_grid(Kernel kernel, dim3 grd, dim3 blk, cudaStream_t st, const DenseRowsArgs& a) {
     // Sub-wave grids (< 1 full wave = sm_count * 6 blk/SM, e.g. ffn_down/attn_o = 208, attn_qgkv = 272 on 70 SMs)
@@ -500,6 +669,12 @@ void launch_rows(const DenseRowsArgs& a, cudaStream_t st) {
     const dim3 blk(32 * kDecodeWarps);
 #if defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__)
     static const bool simt_old = std::getenv("BASALT_STQ_T8_OLD") != nullptr;
+    const bool same_rate = a.n_mat == 1 || (a.n == a.n1 && a.mult == a.mult1 && a.mask0 == a.mask0_1 && a.mask1 == a.mask1_1);
+    if (!simt_old && a.T >= 9 && same_rate && (a.rows % 64) == 0 && (a.K % 128) == 0) {
+        launch_dense_wmma(a, st);
+        check_cuda("stq_dense_wmma");
+        return;
+    }
     if (!simt_old) {
         const dim3 grd_hip(grd.x, (unsigned) ((a.T + 7) / 8));
         if (a.n_mat == 2 && a.n != a.n1) {
