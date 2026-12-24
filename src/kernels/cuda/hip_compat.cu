@@ -1277,13 +1277,13 @@ __device__ __forceinline__ void wm_nv_prefetch(WNvStage& r, const wgemm::Matrix&
 
 template <int NCH>
 __device__ __forceinline__ void wm_nv_decode(uint16_t* dst, const WNvStage& r, int k0, int tid, int stride,
-                                             const int (&chv)[NCH]) {
+                                             const int (&chv)[NCH], const uint16_t* __restrict__ e4tab) {
 #pragma unroll
     for (int k = 0; k < NCH; ++k) {
         const int idx = tid + stride * k;
         const int row = idx >> 3;
         const int ch = chv[k];
-        const uint16_t sb = wm_e4m3_half_bits(r.sb[k]);
+        const uint16_t sb = e4tab[r.sb[k]];
         const __half sh = __ushort_as_half(sb);
         const __half2 sc2 = __halves2half2(sh, sh);
         const uint32_t cw = r.cw[k];
@@ -1301,13 +1301,84 @@ __device__ __forceinline__ void wm_nv_decode(uint16_t* dst, const WNvStage& r, i
     (void) k0;
 }
 
+// NVFP4 weight staging per 16-value scale group: one scale byte per group (two 8-value chunks), halving
+// scale loads/conversions and offset arithmetic versus per-chunk staging.
+struct WNvGroup {
+    uint2 cw;
+    uint8_t sb;
+};
+template <int NCHG>
+__device__ __forceinline__ void wm_nv_goffsets(int tid, int stride, int K, int bn0, size_t (&coff)[NCHG],
+                                               size_t (&soff)[NCHG], int (&grp)[NCHG]) {
+    const int k64 = K / 64;
+#pragma unroll
+    for (int k = 0; k < NCHG; ++k) {
+        const int idx = tid + stride * k;
+        const int row = idx >> 2, g = idx & 3;
+        const int wr = bn0 + row;
+        coff[k] = (size_t) wr * (size_t) (K / 2) + (size_t) (g * 8);
+        soff[k] = (size_t) (((size_t) (wr / 128) * (size_t) k64) * 512ull) +
+                  (size_t) ((wr & 31) * 16 + ((wr & 127) >> 5) * 4 + g);
+        grp[k] = g;
+    }
+}
+template <int NCHG>
+__device__ __forceinline__ void wm_nv_gprefetch(WNvGroup (&r)[NCHG], const wgemm::Matrix& m, int K, int k0, int tid,
+                                                int stride, const size_t (&coff)[NCHG], const size_t (&soff)[NCHG]) {
+    const uint8_t* codes = m.w;
+    const uint8_t* scales = m.w + nvfp4p::scale_offset(m.rows, K);
+    const size_t cadd = (size_t) (k0 / 2), sadd = (size_t) ((k0 / 64) * 512);
+#pragma unroll
+    for (int k = 0; k < NCHG; ++k) {
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(codes + coff[k] + cadd);
+        r[k].cw = make_uint2(p[0], p[1]);
+        r[k].sb = scales[soff[k] + sadd];
+    }
+    (void) tid; (void) stride;
+}
+template <int NCHG>
+__device__ __forceinline__ void wm_nv_gdecode(uint16_t* dst, const WNvGroup (&r)[NCHG], int tid, int stride,
+                                              const int (&grp)[NCHG], const uint16_t* __restrict__ e4tab,
+                                              const uint32_t* __restrict__ e2tab) {
+#pragma unroll
+    for (int k = 0; k < NCHG; ++k) {
+        const int row = (tid + stride * k) >> 2;
+        const int g = grp[k];
+        const __half sh = __ushort_as_half(e4tab[r[k].sb]);
+        const __half2 sc2 = __halves2half2(sh, sh);
+        const uint32_t cws[2] = {r[k].cw.x, r[k].cw.y};
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint32_t cw = cws[h];
+            uint32_t hw[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t pk = e2tab[(cw >> (8 * j)) & 0xffu];
+                __half2 hv = *reinterpret_cast<const __half2*>(&pk);
+                hv = __hmul2(hv, sc2);
+                hw[j] = *reinterpret_cast<const uint32_t*>(&hv);
+            }
+            const int ch = 2 * g + h;
+            *reinterpret_cast<uint4*>(&dst[(size_t) row * 64 + (size_t) wm_swz8(row, ch)]) =
+                make_uint4(hw[0], hw[1], hw[2], hw[3]);
+        }
+    }
+}
+
 template <int FMT, int EPI, int BM>
 __global__ void __launch_bounds__((BM == 16 ? 128 : 256), (BM == 16 && EPI == 0 ? 6 : 1)) wgemm_wmma_kernel(WmArgs a) {
     constexpr int BN = 64, BK = 64;
     constexpr int MT = BM == 16 ? 1 : 2;
     __shared__ __align__(16) uint16_t sA[BM][BK];
     __shared__ __align__(16) uint16_t sW[EPI == 1 ? 2 : 1][BN][BK];
+    __shared__ uint16_t sE4[256];
+    __shared__ uint32_t sE2[256];
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    for (int i = tid; i < 256; i += (int) blockDim.x) {
+        sE4[i] = wm_e4m3_half_bits((uint32_t) i);
+        sE2[i] = wm_e2m1_byte_h2((uint32_t) i);
+    }
+    __syncthreads();
     const int wm = BM == 16 ? 0 : (warp >> 2), wn = BM == 16 ? warp : (warp & 3);
     const int l16 = lane & 15, hi_l = lane >> 4;
     const int mi = EPI == 1 ? 0 : (int) blockIdx.z;
@@ -1319,17 +1390,19 @@ __global__ void __launch_bounds__((BM == 16 ? 128 : 256), (BM == 16 && EPI == 0 
     wm_f32x8 cG[MT], cU[MT];
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) { cG[mt] = {}; cU[mt] = {}; }
-    constexpr int kNch = BM == 16 ? 4 : 2;
+    constexpr int kNchG = BM == 16 ? 2 : 1;
     constexpr int kNStride = BM == 16 ? 128 : 256;
-    int ncoff[kNch], nsoff[kNch], nchv[kNch];
-    int ucoff[kNch], usoff[kNch], uchv[kNch];
-    WNvStage wcur, wcurU;
+    size_t ncoff[kNchG], nsoff[kNchG];
+    int ngrp[kNchG];
+    size_t ucoff[kNchG], usoff[kNchG];
+    int ugrp[kNchG];
+    WNvGroup wcur[kNchG], wcurU[kNchG];
     if constexpr (FMT == 2) {
-        wm_nv_offsets<kNch>(tid, kNStride, (int) K, bn0, ncoff, nsoff, nchv);
-        wm_nv_prefetch<kNch>(wcur, m0m, (int) K, 0, tid, kNStride, ncoff, nsoff, nchv);
+        wm_nv_goffsets<kNchG>(tid, kNStride, (int) K, bn0, ncoff, nsoff, ngrp);
+        wm_nv_gprefetch<kNchG>(wcur, m0m, (int) K, 0, tid, kNStride, ncoff, nsoff);
         if (EPI == 1) {
-            wm_nv_offsets<kNch>(tid, kNStride, (int) K, bn0, ucoff, usoff, uchv);
-            wm_nv_prefetch<kNch>(wcurU, a.c.m[1], (int) K, 0, tid, kNStride, ucoff, usoff, uchv);
+            wm_nv_goffsets<kNchG>(tid, kNStride, (int) K, bn0, ucoff, usoff, ugrp);
+            wm_nv_gprefetch<kNchG>(wcurU, a.c.m[1], (int) K, 0, tid, kNStride, ucoff, usoff);
         }
     }
 
@@ -1371,8 +1444,8 @@ __global__ void __launch_bounds__((BM == 16 ? 128 : 256), (BM == 16 && EPI == 0 
             }
         }
         if constexpr (FMT == 2) {
-            wm_nv_decode<kNch>(&sW[0][0][0], wcur, (int) k0, tid, kNStride, nchv);
-            if (EPI == 1) wm_nv_decode<kNch>(&sW[1][0][0], wcurU, (int) k0, tid, kNStride, uchv);
+            wm_nv_gdecode<kNchG>(&sW[0][0][0], wcur, tid, kNStride, ngrp, sE4, sE2);
+            if (EPI == 1) wm_nv_gdecode<kNchG>(&sW[1][0][0], wcurU, tid, kNStride, ugrp, sE4, sE2);
         } else {
             wm_stage_w<FMT>(&sW[0][0][0], m0m, K, bn0, (int) k0, tid);
             if (EPI == 1) wm_stage_w<FMT>(&sW[1][0][0], a.c.m[1], K, bn0, (int) k0, tid);
@@ -1380,10 +1453,9 @@ __global__ void __launch_bounds__((BM == 16 ? 128 : 256), (BM == 16 && EPI == 0 
         __syncthreads();
         if constexpr (FMT == 2) {
             if (k0 + BK < K) {
-                wm_nv_prefetch<kNch>(wcur, m0m, (int) K, (int) (k0 + BK), tid, kNStride, ncoff, nsoff, nchv);
+                wm_nv_gprefetch<kNchG>(wcur, m0m, (int) K, (int) (k0 + BK), tid, kNStride, ncoff, nsoff);
                 if (EPI == 1)
-                    wm_nv_prefetch<kNch>(wcurU, a.c.m[1], (int) K, (int) (k0 + BK), tid, kNStride, ucoff, usoff,
-                                         uchv);
+                    wm_nv_gprefetch<kNchG>(wcurU, a.c.m[1], (int) K, (int) (k0 + BK), tid, kNStride, ucoff, usoff);
             }
         }
         const int rowW = wn * 16 + l16;
@@ -1477,11 +1549,18 @@ __global__ void __launch_bounds__(BM == 16 ? 128 : 256) wgemm_nv_streamk_kernel(
                                                                                 int* __restrict__ tickets) {
     constexpr int BN = 64, BK = 64, MT = BM == 16 ? 1 : 2;
     constexpr int ACH = BM == 16 ? 1 : 2;
-    constexpr int kNch = BM == 16 ? 4 : 2, kNStride = BM == 16 ? 128 : 256;
+    constexpr int kNchG = BM == 16 ? 2 : 1, kNStride = BM == 16 ? 128 : 256;
     __shared__ __align__(16) uint16_t sA[BM][BK];
     __shared__ __align__(16) uint16_t sW[1][BN][BK];
+    __shared__ uint16_t sE4[256];
+    __shared__ uint32_t sE2[256];
     __shared__ int sdone;
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    for (int i = tid; i < 256; i += (int) blockDim.x) {
+        sE4[i] = wm_e4m3_half_bits((uint32_t) i);
+        sE2[i] = wm_e2m1_byte_h2((uint32_t) i);
+    }
+    __syncthreads();
     const int wm = BM == 16 ? 0 : (warp >> 2), wn = BM == 16 ? warp : (warp & 3);
     const int l16 = lane & 15, hi_l = lane >> 4;
     const int K = (int) a.c.K;
@@ -1498,10 +1577,11 @@ __global__ void __launch_bounds__(BM == 16 ? 128 : 256) wgemm_nv_streamk_kernel(
         const int take = min(end - u, stages - s0);
         const int s1 = s0 + take;
         const int bn0 = tile * BN;
-        int ncoff[kNch], nsoff[kNch], nchv[kNch];
-        WNvStage wcur;
-        wm_nv_offsets<kNch>(tid, kNStride, K, bn0, ncoff, nsoff, nchv);
-        wm_nv_prefetch<kNch>(wcur, m0m, K, s0 * BK, tid, kNStride, ncoff, nsoff, nchv);
+        size_t ncoff[kNchG], nsoff[kNchG];
+        int ngrp[kNchG];
+        WNvGroup wcur[kNchG];
+        wm_nv_goffsets<kNchG>(tid, kNStride, K, bn0, ncoff, nsoff, ngrp);
+        wm_nv_gprefetch<kNchG>(wcur, m0m, K, s0 * BK, tid, kNStride, ncoff, nsoff);
         f32x8 cG[MT];
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) cG[mt] = {};
@@ -1525,10 +1605,10 @@ __global__ void __launch_bounds__(BM == 16 ? 128 : 256) wgemm_nv_streamk_kernel(
                 }
                 if (tok < BM) *reinterpret_cast<uint4*>(&sA[tok][wm_swz8(tok, ch)]) = make_uint4(hw[0], hw[1], hw[2], hw[3]);
             }
-            wm_nv_decode<kNch>(&sW[0][0][0], wcur, k0, tid, kNStride, nchv);
+            wm_nv_gdecode<kNchG>(&sW[0][0][0], wcur, tid, kNStride, ngrp, sE4, sE2);
             __syncthreads();
             if (st + 1 < s1)
-                wm_nv_prefetch<kNch>(wcur, m0m, K, (st + 1) * BK, tid, kNStride, ncoff, nsoff, nchv);
+                wm_nv_gprefetch<kNchG>(wcur, m0m, K, (st + 1) * BK, tid, kNStride, ncoff, nsoff);
             const int rowW = wn * 16 + l16;
 #pragma unroll
             for (int ks = 0; ks < 4; ++ks) {
