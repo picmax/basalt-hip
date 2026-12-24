@@ -269,6 +269,18 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
 // accumulation) from the matrix's values written out as bf16 for the call (exact), its tensor scale applied to the sums.
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
+#if defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__)
+    if (!main_bits_) {
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4;
+        c.K = w.K;
+        c.m[0] = {w.w, w.rows, w.scale, y, ld};
+        c.n = 1;
+        wg::Workspace ws{};
+        wg::gemm(c, act, rows, ws, st);
+        return;
+    }
+#endif
     bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
     const uint16_t* wb = wb_;
     const cublasHandle_t h = (cublasHandle_t) blas_;
