@@ -258,60 +258,86 @@ __global__ void __launch_bounds__(512) product_kernel(ProdArgs<MODE> p) {
         cG[mt] = {0, 0, 0, 0, 0, 0, 0, 0};
         cU[mt] = {0, 0, 0, 0, 0, 0, 0, 0};
     }
-    for (int k0 = 0; k0 < K; k0 += BK) {
+    struct RawStage {
+        uint32_t ac[4];
+        uint8_t as[4];
+        uint32_t wc[SWIGLU ? 2 : 1];
+        uint8_t ws[SWIGLU ? 2 : 1];
+    };
+    auto load_raw = [&](int k0, RawStage& r) {
+        const int chA = tid & 7;
+        const int kkA = k0 + chA * 8;
 #pragma unroll
         for (int ai = 0; ai < 4; ++ai) {
             const int idx = tid + ai * 512;
-            const int tok = idx >> 3, ch = idx & 7;
+            const int tok = idx >> 3;
             const int t = m0 + tok;
-            const int kk = k0 + ch * 8;
-            uint4 q = make_uint4(0, 0, 0, 0);
             if (t < p.tokens) {
-                const uint32_t cw = *reinterpret_cast<const uint32_t*>(acodes + (size_t) t * (size_t) (p.K / 2) + kk / 2);
-                const uint8_t sb = ascales[act_scale_off(t, kk / 16, K)];
-                const __half sh = __ushort_as_half(sE4[sb]);
-                const __half2 sc2 = __halves2half2(sh, sh);
-                uint32_t hw[4];
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    uint32_t pk = sE2[(cw >> (8 * j)) & 0xffu];
-                    __half2 hv = *reinterpret_cast<const __half2*>(&pk);
-                    hv = __hmul2(hv, sc2);
-                    hw[j] = *reinterpret_cast<const uint32_t*>(&hv);
-                }
-                q = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+                r.ac[ai] = *reinterpret_cast<const uint32_t*>(acodes + (size_t) t * (size_t) (p.K / 2) + kkA / 2);
+                r.as[ai] = ascales[act_scale_off(t, kkA / 16, K)];
+            } else {
+                r.ac[ai] = 0; r.as[ai] = 0;
             }
-            if (tok < BM) *reinterpret_cast<uint4*>(&sA[tok][swz8(tok, ch)]) = q;
+        }
+        const int row = tid >> 3, ch = tid & 7;
+        const int wr = bn0 + row;
+        const int kk = k0 + ch * 8;
+        const int group = kk / 16;
+        r.wc[0] = *reinterpret_cast<const uint32_t*>(w0 + (size_t) wr * (size_t) (p.K / 2) + kk / 2);
+        r.ws[0] = ws0c[scale_index(wr, group, p.K)];
+        if constexpr (SWIGLU) {
+            r.wc[1] = *reinterpret_cast<const uint32_t*>(w1 + (size_t) wr * (size_t) (p.K / 2) + kk / 2);
+            r.ws[1] = ws1c[scale_index(wr, group, p.K)];
+        }
+    };
+    auto store_raw = [&](const RawStage& r) {
+        const int ch = tid & 7;
+#pragma unroll
+        for (int ai = 0; ai < 4; ++ai) {
+            const int idx = tid + ai * 512;
+            const int tok = idx >> 3;
+            const uint8_t sb = r.as[ai];
+            const __half sh = __ushort_as_half(sE4[sb]);
+            const __half2 sc2 = __halves2half2(sh, sh);
+            const uint32_t cw = r.ac[ai];
+            uint32_t hw[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t pk = sE2[(cw >> (8 * j)) & 0xffu];
+                __half2 hv = *reinterpret_cast<const __half2*>(&pk);
+                hv = __hmul2(hv, sc2);
+                hw[j] = *reinterpret_cast<const uint32_t*>(&hv);
+            }
+            if (tok < BM) *reinterpret_cast<uint4*>(&sA[tok][swz8(tok, ch)]) = make_uint4(hw[0], hw[1], hw[2], hw[3]);
         }
         {
-            const int row = tid >> 3, ch = tid & 7;
-            const int wr = bn0 + row;
-            const int kk = k0 + ch * 8;
-            const int group = kk / 16;
-            auto dec = [&](const uint8_t* wbase, const uint8_t* wsc, uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3) {
-                const uint32_t cw = *reinterpret_cast<const uint32_t*>(wbase + (size_t) wr * (size_t) (p.K / 2) + kk / 2);
-                const uint8_t sb = wsc[scale_index(wr, group, p.K)];
+            const int row = tid >> 3;
+#pragma unroll
+            for (int mat = 0; mat < (SWIGLU ? 2 : 1); ++mat) {
+                const uint8_t sb = r.ws[mat];
                 const __half sh = __ushort_as_half(sE4[sb]);
                 const __half2 sc2 = __halves2half2(sh, sh);
+                const uint32_t cw = r.wc[mat];
                 uint32_t hw[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    uint32_t pk = sE2[(cw >> (8 * j)) & 0xffu];
+                    const uint32_t pk = sE2[(cw >> (8 * j)) & 0xffu];
                     __half2 hv = *reinterpret_cast<const __half2*>(&pk);
                     hv = __hmul2(hv, sc2);
                     hw[j] = *reinterpret_cast<const uint32_t*>(&hv);
                 }
-                a0 = hw[0]; a1 = hw[1]; a2 = hw[2]; a3 = hw[3];
-            };
-            uint32_t a0, a1, a2, a3;
-            dec(w0, ws0c, a0, a1, a2, a3);
-            *reinterpret_cast<uint4*>(&sW[0][row][swz8(row, ch)]) = make_uint4(a0, a1, a2, a3);
-            if constexpr (SWIGLU) {
-                dec(w1, ws1c, a0, a1, a2, a3);
-                *reinterpret_cast<uint4*>(&sW[1][row][swz8(row, ch)]) = make_uint4(a0, a1, a2, a3);
+                *reinterpret_cast<uint4*>(&sW[mat][row][swz8(row, ch)]) = make_uint4(hw[0], hw[1], hw[2], hw[3]);
             }
         }
-        __syncthreads();
+    };
+    RawStage raw;
+    load_raw(0, raw);
+    store_raw(raw);
+    __syncthreads();
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const int kn = k0 + BK;
+        RawStage rawn;
+        if (kn < K) load_raw(kn, rawn);
         const int rowW = wn * 16 + l16;
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
@@ -326,6 +352,10 @@ __global__ void __launch_bounds__(512) product_kernel(ProdArgs<MODE> p) {
                 cG[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvec, cG[mt]);
                 if constexpr (SWIGLU) cU[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvec1, cU[mt]);
             }
+        }
+        __syncthreads();
+        if (kn < K) {
+            store_raw(rawn);
         }
         __syncthreads();
     }
