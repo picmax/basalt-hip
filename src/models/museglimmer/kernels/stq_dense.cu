@@ -145,6 +145,79 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
     const int b0 = warp * nb / kDecodeWarps, b1 = (warp + 1) * nb / kDecodeWarps;
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
 
+#if defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__)
+    // RDNA4 has no cp.async / global_load_lds: prefetch the next half's trellis words into registers, store the
+    // current half to shared, compute, so the next global loads overlap the WMMA work.
+    struct WReg { uint4 a, b; };
+    auto fetch_half = [&](int hidx, WReg& r) {
+        const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
+        if (lane < n) r.a = src4[lane];
+        if constexpr (!Policy::kStatic || Policy::kN > 32) {
+            if (lane + 32 < n) r.b = src4[lane + 32];
+        }
+    };
+    auto store_half = [&](const WReg& r) {
+        uint4* dst4 = (uint4*) wsmem[warp][0];
+        if (lane < n) dst4[lane] = r.a;
+        if constexpr (!Policy::kStatic || Policy::kN > 32) {
+            if (lane + 32 < n) dst4[lane + 32] = r.b;
+        }
+    };
+    WReg cur;
+    if (b0 < b1) fetch_half(2 * b0, cur);
+    bk::pdl_wait();
+
+    const int gid = lane >> 2, tig = lane & 3;
+    const int eb = gid, ec0 = 2 * tig, ec1 = ec0 + 1;
+    const int t_act = min(eb, a.T - 1), c0 = min(ec0, a.T - 1), c1 = min(ec1, a.T - 1);
+    const int kt_stride = a.T * 4;
+    const uint2* __restrict__ xh =
+        (const uint2*) a.hi + ((size_t) m * (size_t) kt_n * (size_t) a.T + (size_t) t_act) * 4u + tig;
+    const float* __restrict__ inv_m = a.inv + (size_t) m * (size_t) nb * (size_t) a.T;
+
+    float rh0[4] = {0.f, 0.f, 0.f, 0.f};
+    float rh1[4] = {0.f, 0.f, 0.f, 0.f};
+
+    if (b0 < b1) {
+#pragma unroll 1
+        for (int b = b0; b < b1; ++b) {
+            uint32_t dh0[2] = {0u, 0u};
+            uint32_t dh1[2] = {0u, 0u};
+#pragma unroll 1
+            for (int half = 0; half < 2; ++half) {
+                const bool has_next = (half == 0) || (b + 1 < b1);
+                store_half(cur);
+                WReg nxt;
+                if (has_next) fetch_half(2 * b + half + 1, nxt);
+                const uint2* xh_h = xh + (size_t) (8 * b + 4 * half) * (size_t) kt_stride;
+                uint2 h[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) h[i] = __ldg(xh_h + i * kt_stride);
+                __syncwarp();
+                const uint32_t* wcur = wsmem[warp][0];
+                auto body = [&](int i, uint2 hv) {
+                    const uint32_t* t0 = wcur + i * n;
+                    const uint32_t* t1 = t0 + W;
+                    uint32_t w0[LW::NW], af[4];
+#pragma unroll
+                    for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx[j]];
+                    Policy::frag(lw, w0, pp, af);
+                    mma16816_f16(dh0, af, hv.x, hv.y);
+#pragma unroll
+                    for (int j = 0; j < LW::NW; ++j) w0[j] = t1[lw.idx[j]];
+                    Policy::frag(lw, w0, pp, af);
+                    mma16816_f16(dh1, af, hv.x, hv.y);
+                };
+#pragma unroll
+                for (int i = 0; i < 4; ++i) body(i, h[i]);
+                __syncwarp();
+                if (has_next) cur = nxt;
+            }
+            const float* inv_b = inv_m + (size_t) b * (size_t) a.T;
+            fold_f16_block(rh0, rh1, dh0, dh1, __ldg(inv_b + c0), __ldg(inv_b + c1));
+        }
+    }
+#else
     auto issue_half = [&](int stage, int hidx) {
         const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
         uint4* dst4 = (uint4*) wsmem[warp][stage];
@@ -208,6 +281,7 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
             fold_f16_block(rh0, rh1, dh0, dh1, __ldg(inv_b + c0), __ldg(inv_b + c1));
         }
     }
+#endif
     // Signal dependents only after the K-loop: launching them earlier parks their blocks on SM slots while they wait.
     bk::pdl_launch_dependents();
     if (ec0 < a.T) {
