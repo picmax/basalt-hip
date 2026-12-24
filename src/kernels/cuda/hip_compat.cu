@@ -665,9 +665,177 @@ void f32_rows_dot(const float*, const float*, float*, int64_t, int64_t, int64_t,
 
 // ---- public: sampler -----------------------------------------------------------------------------------------------
 
+// Fast one-block-per-row narrow sampler: histogram-selects the top-k logits in two 12-bit radix passes over
+// the vocabulary (instead of the 64 full-vocabulary scans the generic row kernel does), then sorts and draws.
+static inline bool sample_fast_eligible(const SamplerParams& p, int list_len) {
+    return !p.greedy && p.temperature > 0.f && list_len <= kSamplerNarrowMax && p.think_temperature < 0.f &&
+           p.tfs_z == 0.f && p.typical_p == 0.f && p.top_a == 0.f && p.xtc_prob == 0.f &&
+           p.dyna_low == p.dyna_high && p.smooth_factor == 0.f && p.penalty_last_n <= 0 &&
+           p.logit_bias == nullptr && p.allow_mask == nullptr;
+}
+
+__global__ void __launch_bounds__(256) sample_fast_kernel(const float* logits, int n_vocab, SamplerParams p,
+                                                          int* out, int n_rows, int list_len, int n_top_out) {
+    const int row = (int) blockIdx.x;
+    if (row >= n_rows) return;
+    const int tid = (int) threadIdx.x, nt = (int) blockDim.x;
+    const float* lr = logits + (size_t) row * n_vocab;
+    __shared__ unsigned hist[4096];
+    __shared__ float ca_l[64], cb_l[64], cl[64];
+    __shared__ int ca_i[64], cb_i[64], ci[64];
+    __shared__ int sK, sna, snb, scut1, scut2, stotal;
+    __shared__ float smx;
+    for (int i = tid; i < 4096; i += nt) hist[i] = 0;
+    if (tid == 0) stotal = 0;
+    __syncthreads();
+    const auto key = [](float v) -> uint32_t {
+        const uint32_t b = __float_as_uint(v);
+        return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+    };
+    const auto isfinite = [](float v) -> bool { return v == v && v != INFINITY && v != -INFINITY; };
+    for (int v = tid; v < n_vocab; v += nt) {
+        const float l = lr[v];
+        if (!isfinite(l)) continue;
+        atomicAdd(&hist[key(l) >> 20], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int K = list_len, total = 0;
+        for (int i = 0; i < 4096; ++i) total += (int) hist[i];
+        if (K > total) K = total;
+        stotal = total;
+        sK = K;
+        int cum = 0, bcut = -1;
+        if (K > 0) {
+            for (int b = 4095; b >= 0; --b) {
+                const int h = (int) hist[b];
+                if (cum + h >= K) { bcut = b; break; }
+                cum += h;
+            }
+        }
+        scut1 = bcut;
+    }
+    __syncthreads();
+    if (tid == 0) sna = 0;
+    for (int i = tid; i < 4096; i += nt) hist[i] = 0;
+    __syncthreads();
+    const int K = sK, bcut = scut1;
+    if (K <= 0) {
+        if (tid == 0) out[row] = 0;
+        return;
+    }
+    // second radix level inside bin bcut
+    __shared__ unsigned sabove;
+    if (tid == 0) sabove = 0;
+    __syncthreads();
+    for (int v = tid; v < n_vocab; v += nt) {
+        const float l = lr[v];
+        if (!isfinite(l)) continue;
+        const uint32_t u = key(l);
+        const int b = (int) (u >> 20);
+        if (b > bcut) atomicAdd(&sabove, 1u);
+        else if (b == bcut) atomicAdd(&hist[(u >> 8) & 4095], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const int a1 = (int) sabove;
+        int K2 = K - a1;
+        if (K2 < 0) K2 = 0;
+        int cum = 0, cut2 = -1;
+        for (int b = 4095; b >= 0; --b) {
+            const int h = (int) hist[b];
+            if (cum + h >= K2 && K2 > 0) { cut2 = b; break; }
+            cum += h;
+        }
+        if (K2 == 0) cut2 = 4096;
+        scut2 = cut2;
+        sna = 0;
+        snb = 0;
+    }
+    __syncthreads();
+    const int cut2 = scut2;
+    const uint32_t cut20 = cut2 >= 4096 ? (((uint32_t) bcut + 1u) << 12) - 1u
+                                        : (((uint32_t) bcut << 12) | (uint32_t) cut2);
+    for (int v = tid; v < n_vocab; v += nt) {
+        const float l = lr[v];
+        if (!isfinite(l)) continue;
+        const uint32_t u20 = key(l) >> 8;
+        if (u20 > cut20) {
+            const int slot = atomicAdd(&sna, 1);
+            if (slot < 64) { ca_l[slot] = l; ca_i[slot] = v; }
+        } else if (u20 == cut20 && cut2 < 4096) {
+            const int slot = atomicAdd(&snb, 1);
+            if (slot < 64) { cb_l[slot] = l; cb_i[slot] = v; }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int Kt = sK;
+        int na = sna; if (na > Kt) na = Kt;
+        int nb = Kt - na; if (nb > snb) nb = snb;
+        const int total = na + nb;
+        for (int k = 0; k < na; ++k) { cl[k] = ca_l[k]; ci[k] = ca_i[k]; }
+        for (int k = 0; k < nb; ++k) { cl[na + k] = cb_l[k]; ci[na + k] = cb_i[k]; }
+        // insertion sort descending by logit, lower id first on ties
+        for (int i = 1; i < total; ++i) {
+            const float lv = cl[i];
+            const int iv = ci[i];
+            int j = i - 1;
+            while (j >= 0 && (cl[j] < lv || (cl[j] == lv && ci[j] > iv))) {
+                cl[j + 1] = cl[j]; ci[j + 1] = ci[j]; --j;
+            }
+            cl[j + 1] = lv; ci[j + 1] = iv;
+        }
+        float mx = total > 0 ? cl[0] : 0.f;
+        const float temp = p.temperature;
+        float probs[64], sum = 0.f;
+        for (int k = 0; k < total; ++k) {
+            probs[k] = expf((cl[k] - mx) / temp);
+            sum += probs[k];
+        }
+        float acc = 0.f;
+        int keep = 1;
+        const float topp = p.top_p <= 0.f ? 1.f : p.top_p;
+        const float minp = p.min_p > 0.f ? p.min_p * (sum > 0.f ? probs[0] / sum : 0.f) : -1.f;
+        for (int k = 0; k < total; ++k) {
+            const float pv = sum > 0.f ? probs[k] / sum : 0.f;
+            acc += pv;
+            if (p.min_p > 0.f && pv < minp && keep >= p.min_keep) break;
+            keep = k + 1;
+            if (acc >= topp && keep >= p.min_keep) break;
+        }
+        if (keep < p.min_keep) keep = total < p.min_keep ? total : p.min_keep;
+        if (keep < 1 && total > 0) keep = 1;
+        float tot = 0.f;
+        for (int k = 0; k < keep; ++k) tot += probs[k];
+        const uint64_t hsh = splitmix(p.seed ^ (p.counter * 0x9E3779B97F4A7C15ULL) ^ (uint64_t) row);
+        const float u = (float) ((hsh >> 11) * 0x1.0p-53) * tot;
+        float c = 0.f;
+        int pick = ci[0];
+        for (int k = 0; k < keep; ++k) {
+            c += probs[k];
+            pick = ci[k];
+            if (u <= c) break;
+        }
+        out[row] = pick;
+        if (p.top_ids && n_top_out > 0) {
+            const int nt_out = n_top_out < total ? n_top_out : total;
+            for (int k = 0; k < nt_out; ++k) p.top_ids[(size_t) row * n_top_out + k] = ci[k];
+            if (nt_out > 0) p.top_ids[(size_t) row * n_top_out + (nt_out - 1)] = ci[nt_out - 1];
+        }
+    }
+}
+
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream) {
     if (n_tokens <= 0) return;
+    const int list_len = (p.top_k > 0 && p.top_k < n_vocab) ? p.top_k : n_vocab;
+    if (sample_fast_eligible(p, list_len)) {
+        sample_fast_kernel<<<dim3((unsigned) n_tokens), 256, 0, (cudaStream_t) stream>>>(logits, n_vocab, p, out,
+                                                                                         n_tokens, list_len, p.n_top);
+        ck("sample_tokens_fast");
+        return;
+    }
     for (int row = 0; row < n_tokens; ++row) {
         const uint64_t counter = p.counter;
         sample_row_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, out, row,
