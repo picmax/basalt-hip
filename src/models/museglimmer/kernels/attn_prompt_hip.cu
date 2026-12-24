@@ -719,9 +719,9 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     if (p.sh.n_kv <= 0 || p.sh.n_head % p.sh.n_kv || p.sh.n_head / p.sh.n_kv > kMaxGroup)
         throw std::invalid_argument("museglimmer attn_prompt (HIP): unsupported group");
     static const bool attn_old = std::getenv("BASALT_ATTN_OLD") != nullptr;
-    static const bool attn_f16 = std::getenv("BASALT_ATTN_F16") ? (std::atoi(std::getenv("BASALT_ATTN_F16")) != 0) : false;
-    static const bool attn_fp8 = !attn_f16 &&
-        (std::getenv("BASALT_ATTN_FP8") ? (std::atoi(std::getenv("BASALT_ATTN_FP8")) != 0) : true);
+    static const bool attn_f16 = std::getenv("BASALT_ATTN_F16") ? (std::atoi(std::getenv("BASALT_ATTN_F16")) != 0) : true;
+    static const bool attn_fp8 = !attn_f16 && std::getenv("BASALT_ATTN_FP8") &&
+                                 (std::atoi(std::getenv("BASALT_ATTN_FP8")) != 0);
     if (!attn_old && attn_fp8) {
         const int G = p.sh.n_head / p.sh.n_kv;
         const unsigned groups = (unsigned) ((G + 7) / 8);
