@@ -97,6 +97,12 @@ function(basalt_target_arch target)
   endif()
 endfunction()
 
+function(basalt_drop_sources target regex)
+  get_target_property(_src ${target} SOURCES)
+  list(FILTER _src EXCLUDE REGEX "${regex}")
+  set_property(TARGET ${target} PROPERTY SOURCES ${_src})
+endfunction()
+
 if(BASALT_BACKEND STREQUAL "HIP")
   set(CMAKE_HIP_STANDARD 20)
   set(CMAKE_HIP_STANDARD_REQUIRED ON)

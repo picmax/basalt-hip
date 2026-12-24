@@ -4,9 +4,9 @@
 # On HIP the cuBLAS surface is hipBLAS / hipBLASLt: include/basalt/hip_shim/cublasLt.h maps the names and the types, and
 # the two ROCm libraries are linked directly (roc::hipblas, roc::hipblaslt).
 if(BASALT_BACKEND STREQUAL "HIP")
-  add_library(cublas_library INTERFACE)
-  target_include_directories(cublas_library INTERFACE ${BASALT_CMAKE_ROOT}/include ${_gpu_include_directories})
-  target_link_libraries(cublas_library INTERFACE platform warnings hipblas_libs)
+  add_library(cublas_library STATIC ${BASALT_CMAKE_ROOT}/src/platform/cublas_library_hip.cpp)
+  target_include_directories(cublas_library PUBLIC ${BASALT_CMAKE_ROOT}/include ${_gpu_include_directories})
+  target_link_libraries(cublas_library PUBLIC platform warnings hipblas_libs)
 else()
 # Nothing links cuBLAS itself. The library defines the cuBLAS and cuBLASLt functions Basalt calls, each forwarding through
 # a table that src/platform/cublas_library.cpp fills from the shared libraries the first time one is called (the system

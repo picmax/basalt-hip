@@ -75,7 +75,6 @@ using cublasLtPointerMode_t = hipblasLtPointerMode_t;
 #define CUBLASLT_EPILOGUE_DEFAULT HIPBLASLT_EPILOGUE_DEFAULT
 #define CUBLASLT_MATMUL_ALGO_CONFIG_SPLITK_NUM HIPBLASLT_MATMUL_ALGO_CONFIG_SPLITK_NUM
 #define CUBLASLT_MATMUL_ALGO_CONFIG_REDUCTION_SCHEME HIPBLASLT_MATMUL_ALGO_CONFIG_REDUCTION_SCHEME
-#define cublasLtMatmulAlgoCheck hipblasLtMatmulAlgoCheck
 #define cublasLtMatmulAlgoConfigGetAttribute hipblasLtMatmulAlgoConfigGetAttribute
 #define cublasLtMatmulDescDestroy hipblasLtMatmulDescDestroy
 #define cublasLtMatrixLayoutDestroy hipblasLtMatrixLayoutDestroy
@@ -95,6 +94,18 @@ using cublasMath_t = hipblasMath_t;
 using cublasPointerMode_t = hipblasPointerMode_t;
 using cublasComputeType_t = hipblasComputeType_t;
 using cublasGemmAlgo_t = hipblasGemmAlgo_t;
-using libraryPropertyType = hipblasProperty;
+using libraryPropertyType = hipblasLibraryProperty_t;
+
+
+// hipBLASLt (ROCm 7.14) has no algo check: accept the heuristic's algorithm and report an empty workspace.
+inline cublasStatus_t cublasLtMatmulAlgoCheck(cublasLtHandle_t, cublasLtMatmulDesc_t, cublasLtMatrixLayout_t,
+                                              cublasLtMatrixLayout_t, cublasLtMatrixLayout_t, cublasLtMatrixLayout_t,
+                                              const cublasLtMatmulAlgo_t*, cublasLtMatmulHeuristicResult_t* r) {
+    if (r) {
+        r->workspaceSize = 0;
+        r->state = CUBLAS_STATUS_SUCCESS;
+    }
+    return CUBLAS_STATUS_SUCCESS;
+}
 
 #endif  // __HIP_PLATFORM_AMD__

@@ -110,6 +110,11 @@ using cudaDriverEntryPointQueryResult = hipDriverEntryPointQueryResult;
 #define cudaDeviceDisablePeerAccess hipDeviceDisablePeerAccess
 #define cudaDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
 #define cudaDeviceSynchronize hipDeviceSynchronize
+#define cudaDeviceSetLimit hipDeviceSetLimit
+#define cudaDeviceGetLimit hipDeviceGetLimit
+#define cudaLimitStackSize hipLimitStackSize
+#define cudaLimitMallocHeapSize hipLimitMallocHeapSize
+#define cudaLimitPrintfFifoSize hipLimitPrintfFifoSize
 #define cudaStreamCreate hipStreamCreate
 #define cudaStreamCreateWithFlags hipStreamCreateWithFlags
 #define cudaStreamCreateWithPriority hipStreamCreateWithPriority
@@ -173,8 +178,25 @@ inline cudaError_t cudaGetDriverEntryPointByVersion(const char* symbol, void** f
 
 
 // The explicit-argument launch form (no <<<>>>): HIP keeps the same runtime entry point.
-#define cudaMemcpy2DAsync hipMemcpy2DAsync
-#define cudaMemcpy2D hipMemcpy2D
+// ROCm 7.14's hipMemcpy2D returns hipErrorInvalidValue for pitched host copies here; copy row by row.
+inline cudaError_t cudaMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height,
+                                cudaMemcpyKind kind) {
+    for (size_t r = 0; r < height; ++r) {
+        const cudaError_t e = hipMemcpy(static_cast<char*>(dst) + r * dpitch,
+                                        static_cast<const char*>(src) + r * spitch, width, kind);
+        if (e != hipSuccess) return e;
+    }
+    return hipSuccess;
+}
+inline cudaError_t cudaMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width,
+                                     size_t height, cudaMemcpyKind kind, cudaStream_t stream) {
+    for (size_t r = 0; r < height; ++r) {
+        const cudaError_t e = hipMemcpyAsync(static_cast<char*>(dst) + r * dpitch,
+                                             static_cast<const char*>(src) + r * spitch, width, kind, stream);
+        if (e != hipSuccess) return e;
+    }
+    return hipSuccess;
+}
 #define cudaMemcpy3DAsync hipMemcpy3DAsync
 #define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
 #define cudaGraphInstantiateFlagUseNodePriority hipGraphInstantiateFlagUseNodePriority
