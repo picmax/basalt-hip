@@ -5,6 +5,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -20,23 +21,24 @@ Result ModelAdapter::start(const LoadRequest& req, Started& out) const {
     // its copy streams on the main card (the current device) before the plan sizes anything there; a tier card's come with
     // its experts, after its slots are sized
     if (!loader.prepare({-1}, err)) return {Status::Error, std::string(arch()) + ": " + err};
+    if constexpr (platform::kBoundHostRegistration) {
+        // Pre-allocate pinned file-read staging before m->plan() consumes the adapter's shared-memory budget.
+        if (std::string stage_err; !loader.preallocate_staging(stage_err)) {
+            basalt::log::warn("basalt loader", "preallocating pinned file read staging declined (%s); will allocate on demand",
+                              stage_err.c_str());
+        }
+    }
     core::LoadPlan reads;
     std::vector<std::unique_ptr<ModelSession>> sessions;
     // destroyed before the model and the sessions: a start that left GPU work unconfirmed ends here, before their CUDA
     // teardown waits for that work
-    struct GpuLeftRunningExit {
-        ~GpuLeftRunningExit() {
-            if (!core::gpu_left_running().load()) return;
-            basalt::log::error("basalt start", "the GPU did not confirm the start's work: ending without the CUDA teardown");
-            std::fflush(stdout);
-            std::_Exit(1);
-        }
-    } left_running;
+    const core::GpuLeftRunningExit left_running;
     core::LoadProgress::planning();
     if (Result r = m->plan(req, reads, sessions); !r.ok()) return r;
     if (!core::place_start(loader, reads, err)) return {Status::Error, std::string(arch()) + ": reading the model failed: " + err};
     if (Result r = m->attach(req, sessions); !r.ok()) return r;
-    if (sessions.size() != (size_t) std::max(req.sessions, 1))
+    // a model whose slots fill the memory left may make fewer than asked, never none or more
+    if (sessions.empty() || sessions.size() > (size_t) std::max(req.sessions, 1))
         return {Status::Error, std::string(arch()) + ": the start made " + std::to_string(sessions.size()) + " sessions"};
     core::LoadProgress::complete();
     out.model = std::move(m);

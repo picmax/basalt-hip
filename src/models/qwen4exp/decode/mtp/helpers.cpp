@@ -11,11 +11,16 @@ basalt::kernels::QsaShapes shapes_of(const ModelGeometry& g) {
     s.head_dim = g.head_dim;
     s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
+    s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     return s;
 }
 
 bool read_file(const FileRange& r, std::vector<uint8_t>& out) {
     if (r.empty() || !r.exists()) return false;
+    if (r.held) {
+        out = *r.held;
+        return true;
+    }
     // `fread` passes a request bigger than the stream buffer straight to the read call.
     FILE* f = basalt::platform::open_file_utf8(r.path, "rb");
     if (f == nullptr) return false;

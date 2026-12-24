@@ -24,10 +24,13 @@ def note(log: str, rc, last_err: str = "") -> str:
         return ProcessEngine.death_note(fake)
 
 
+KILL_SIGNAL = getattr(signal, "SIGKILL", signal.SIGTERM)
+
+
 class DeathNote(unittest.TestCase):
     def test_signal_and_last_error_line(self):
-        got = note("basalt load: ready\nbasalt serve: error: GPU watchdog fired\nbasalt serve: bye\n", -int(signal.SIGKILL))
-        self.assertIn("killed by SIGKILL", got)
+        got = note("basalt load: ready\nbasalt serve: error: GPU watchdog fired\nbasalt serve: bye\n", -int(KILL_SIGNAL))
+        self.assertIn(f"killed by {KILL_SIGNAL.name}", got)
         self.assertIn("basalt serve: error: GPU watchdog fired", got)
 
     def test_exit_code_and_last_error_line(self):
@@ -39,9 +42,23 @@ class DeathNote(unittest.TestCase):
     def test_protocol_error_is_named(self):
         self.assertIn("after it reported: bad request", note("basalt serve: ok\n", 1, "bad request"))
 
+    def test_an_ended_engine_is_waited_for_and_its_report_kept(self):
+        # the output closes just before the exit: the note waits for the status instead of racing it
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "engine.log"
+            path.write_text("basalt serve: ok\n")
+            fake = SimpleNamespace(silent_note=None, log_path=str(path), last_err="mtp: no room", ended=True,
+                                   proc=SimpleNamespace(poll=lambda: None, wait=lambda timeout: 1), log_start=0,
+                                   _format_exit_status=ProcessEngine._format_exit_status)
+            got = ProcessEngine.death_note(fake)
+        self.assertIn("exited (code 1) after it reported: mtp: no room", got)
+
+    def test_a_report_without_an_exit_status_is_kept(self):
+        self.assertIn("after it reported: bad request", note("basalt serve: ok\n", None, "bad request"))
+
     def test_no_error_line_says_so_and_does_not_guess(self):
-        got = note("basalt serve: ready\n", -int(signal.SIGKILL))
-        self.assertIn("killed by SIGKILL", got)
+        got = note("basalt serve: ready\n", -int(KILL_SIGNAL))
+        self.assertIn(f"killed by {KILL_SIGNAL.name}", got)
         self.assertIn("last log line: basalt serve: ready", got)
         self.assertNotIn("RAM", got)
 

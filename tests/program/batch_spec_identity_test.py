@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Speculative multi-slot serving (`--serve --batch 2/4/8 --spec 8`) matches `--batch 1` token for token.
+"""Speculative multi-slot serving (`--serve` with 2/4/8 slots, `--spec 8`) matches one slot token for token.
 
     batch_spec_identity_test.py ENGINE MODEL.basalt [ENGINE ARGS...]
 
 Runs the model's benchmark token fixtures (`conv`, `struct`, `prose`) under greedy decoding (`--spec 8 --prompt-cache 0`)
-first in a single-slot engine (`--serve --batch 1`), then in `--serve --batch B` for B in (2, 4, 8):
-  1. Each slot's prompt run alone in slot 0 must match the `--batch 1` reference.
-  2. All B slots run concurrently (cold / graph-capture pass) must match the `--batch 1` reference.
+first in a single-slot engine, then in one of B slots for B in (2, 4, 8) (`--max-running`):
+  1. Each slot's prompt run alone in slot 0 must match the one-slot reference.
+  2. All B slots run concurrently (cold / graph-capture pass) must match the one-slot reference.
   3. All B slots run concurrently a second time in the same engine (warm / graph-replay pass) must match the reference.
 """
 from __future__ import annotations
@@ -17,7 +17,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from batch_identity import run_slots as batch_slots  # noqa: E402
+
 PROMPTS = ("conv", "struct", "prose")
 
 
@@ -38,10 +42,13 @@ class Engine:
     def __init__(self, cmd: list[str], log_path: Path):
         self.log = open(log_path, "w")
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1)
+        self.info = set()
         while True:
             line = self.p.stdout.readline()
             if not line:
                 raise RuntimeError(f"engine exited before READY (see {log_path})")
+            if line.startswith("INFO "):
+                self.info.update(line.split()[1:])
             if line.startswith("READY"):
                 break
 
@@ -68,35 +75,7 @@ class Engine:
 
 
 def run_slots(eng: Engine, jobs: list[tuple[int, str]], max_new: int) -> dict[int, list[int]]:
-    toks: dict[int, list[int]] = {b: [] for b, _ in jobs}
-    live: set[int] = set()
-
-    def handle(line: str, admitting: int) -> int | None:
-        f = line.split()
-        if not f:
-            return None
-        if f[0] == "T" and admitting >= 0:
-            toks[admitting].append(int(f[1]))
-        elif f[0] == "BT":
-            toks[int(f[1])].extend(int(x) for x in f[2:])
-        elif f[0] == "BDONE":
-            live.discard(int(f[1]))
-        elif f[0] == "BADM":
-            b = int(f[1])
-            if f[2] != "0":
-                live.add(b)
-            return b
-        elif f[0] == "ERR":
-            raise RuntimeError(line)
-        return None
-
-    for b, ids in jobs:
-        eng.send(f"BGEN {b} {max_new} {ids}")
-        while handle(eng.read(), b) != b:
-            pass
-    while live:
-        handle(eng.read(), -1)
-    return toks
+    return batch_slots(eng, jobs, max_new)[0]
 
 
 def main() -> int:
@@ -113,12 +92,15 @@ def main() -> int:
         extra = ["--spec", "8", *extra]
 
     fixtures = Path(args.fixtures) if args.fixtures else default_fixtures(args.model)
+    flag = "--max-running"
     slot_counts = [int(x) for x in args.slots.split(",") if x.strip()]
+    if not slot_counts or min(slot_counts) < 1 or args.tokens < 1:
+        ap.error("--slots and --tokens must be positive")
 
     with tempfile.TemporaryDirectory(prefix="basalt_batch_spec_") as tmp:
         tmp_dir = Path(tmp)
         ref_eng = Engine(
-            [args.engine, "--model", args.model, "--serve", "--batch", "1", "--prompt-cache", "0", *extra],
+            [args.engine, "--model", args.model, "--serve", flag, "1", "--prompt-cache", "0", *extra],
             tmp_dir / "ref.log",
         )
         try:
@@ -130,7 +112,7 @@ def main() -> int:
         for n in slot_counts:
             ids = [fixture_ids(fixtures, PROMPTS[j % len(PROMPTS)]) for j in range(n)]
             eng = Engine(
-                [args.engine, "--model", args.model, "--serve", "--batch", str(n), "--prompt-cache", "0", *extra],
+                [args.engine, "--model", args.model, "--serve", flag, str(n), "--prompt-cache", "0", *extra],
                 tmp_dir / f"batch_{n}.log",
             )
             try:
@@ -148,13 +130,13 @@ def main() -> int:
                 if not (ok_alone and ok_cold and ok_warm):
                     failures += 1
                     print(
-                        f"FAIL --batch {n} slot {b} ({PROMPTS[b % len(PROMPTS)]}): "
+                        f"FAIL {flag} {n} slot {b} ({PROMPTS[b % len(PROMPTS)]}): "
                         f"alone={'ok' if ok_alone else 'DIFF'} "
                         f"cold={'ok' if ok_cold else 'DIFF'} "
                         f"warm={'ok' if ok_warm else 'DIFF'}"
                     )
             if failures == 0:
-                print(f"--batch {n} ({args.tokens} tok/slot, alone + cold + warm): IDENTICAL")
+                print(f"{flag} {n} ({args.tokens} tok/slot, alone + cold + warm): IDENTICAL")
 
     if failures:
         print(f"batch_spec_identity_test: {failures} slot failures")

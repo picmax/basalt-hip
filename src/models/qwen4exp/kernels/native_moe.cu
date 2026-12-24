@@ -22,6 +22,7 @@
 // SOFTWARE.
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/diag.hpp"
 #include <cuda_runtime.h>
@@ -30,13 +31,15 @@
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
-#include "basalt/kernels/dm_hip_compat.cuh"
 
 namespace basalt::kernels {
 namespace {
 __global__ void combine(const float* __restrict__ parts, const float* __restrict__ weights,
                         const float* __restrict__ shared, float* __restrict__ output,
                         int64_t n_embd, int k) {
+    // a programmatic dependent of the experts' last kernel, and the next read's first kernel starts during this one
+    pdl_launch_dependents();
+    pdl_wait();
     // blockIdx.y = the token of a multi-token launch (0 for the single one)
     const int64_t tk = blockIdx.y;
     parts += tk * k * n_embd; weights += tk * k; if (shared) shared += tk * n_embd; output += tk * n_embd;
@@ -79,8 +82,8 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
         throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
-    combine<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        parts, weights, shared, output, n_embd, int(k));
+    launch_pdl(combine, dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), dim3(256), 0,
+               static_cast<cudaStream_t>(stream), parts, weights, shared, output, n_embd, int(k));
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -90,15 +93,9 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
 namespace {
 // The shared expert's per-token gate as its own kernel applied it: a separate IEEE product, never fused into the sum.
 __device__ __forceinline__ float sh_mul(float a, float b) {
-#if defined(__HIP_PLATFORM_AMD__)
-    float d;
-    asm("v_mul_f32 %0, %1, %2" : "=v"(d) : "v"(a), "v"(b));
-    return d;
-#else
     float d;
     asm("mul.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
     return d;
-#endif
 }
 __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* peer_rows, const float* cpu_rows,
                                   const DmPlan* __restrict__ plan, const float* __restrict__ weights,
@@ -108,7 +105,7 @@ __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* 
     __shared__ int s_kind[16];
     const int64_t tk = blockIdx.y;
     if (threadIdx.x == 0 && peer_done != nullptr) {
-        if (plan->counts[2] > 0) while (*peer_done < ring) __nanosleep(100);
+        if (plan->counts[2] > 0) while (doorbell_load_relaxed(const_cast<const uint32_t*>(peer_done)) < ring) __nanosleep(100);
         if (plan->counts[3] > 0) while (*host_flag < ring) __nanosleep(100);
         __threadfence_system();
     }
@@ -120,11 +117,7 @@ __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* 
     auto row = [&](int j) -> float {
         const int64_t off = (tk * k + j) * n_embd + col;
         const int kd = s_kind[j];
-#if defined(__HIP_PLATFORM_AMD__)
-        if ((unsigned) kd <= 1u) return parts[off];   // CUDA0's own and its staged share
-#else
-        if ((unsigned) kd <= 1u) return __fadd_rn(0.0f, parts[off]);   // CUDA0's own and its staged share
-#endif
+        if ((unsigned) kd <= 1u) return __fadd_rn(0.0f, parts[off]);   // CUDA0's own and its PCIe share
         return __ldcv(kd >= 2 ? peer_rows + off : cpu_rows + off);
     };
     float sum = row(0) * weights[0];
@@ -136,19 +129,11 @@ __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* 
 }
 __device__ __forceinline__ unsigned ld_acquire_gpu(const unsigned* p) {
     unsigned v;
-#if defined(__HIP_PLATFORM_AMD__)
-    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
-#else
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
-#endif
 }
 __device__ __forceinline__ void st_release_gpu(unsigned* p, unsigned v) {
-#if defined(__HIP_PLATFORM_AMD__)
-    __atomic_store_n(p, v, __ATOMIC_RELEASE);
-#else
     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
-#endif
 }
 // DEC_GLUE & 4: the same sums, four columns a thread with every row loaded before the first add; DEP: a
 // programmatic dependent of dec_moe_wait - CUDA0's rows, the weights and the shared row (all final once the wait
@@ -196,7 +181,7 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
 #pragma unroll
     for (int j = 0; j < KM; ++j) {
         if (j >= k) break;
-        if ((unsigned) s_kind[j] <= 1u)   // CUDA0's own and its staged share
+        if ((unsigned) s_kind[j] <= 1u)   // CUDA0's own and its PCIe share
             v[j] = make_float4(__fadd_rn(0.0f, v[j].x), __fadd_rn(0.0f, v[j].y), __fadd_rn(0.0f, v[j].z),
                                __fadd_rn(0.0f, v[j].w));
         else if (TAG && s_kind[j] >= 2)
@@ -248,7 +233,7 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
             bool rel = false;
             while (waiting(v[j])) {
                 if (rel) break;
-                if ((++spins & 63u) == 0u && *tag_done >= ring) { __threadfence_system(); rel = true; }
+                if ((++spins & 63u) == 0u && doorbell_load_relaxed(const_cast<const uint32_t*>(tag_done)) >= ring) { __threadfence_system(); rel = true; }
                 v[j] = __ldcv(src);
             }
             if (spins > 0) {
@@ -258,11 +243,7 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
                     if (s_kind[i] >= 2 && waiting(v[i])) v[i] = __ldcv(mapped_row(i, 2));
                 }
             }
-#if defined(__HIP_PLATFORM_AMD__)
-            *src = make_float4(__uint_as_float(tag), __uint_as_float(tag), __uint_as_float(tag), __uint_as_float(tag));
-#else
             __stcs(src, make_float4(__uint_as_float(tag), __uint_as_float(tag), __uint_as_float(tag), __uint_as_float(tag)));
-#endif
         }
         if (pmark && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) st_release_gpu(cpu_seen, ring);   // its rows are in
     }
@@ -289,7 +270,6 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 ||
         (cpu_done != nullptr && (dep || tag_done == nullptr || cpu_seen == nullptr)))
         throw std::invalid_argument("dec_moe_combine requires a stream, width, 1..15 experts, tokens");
-#if !defined(__HIP_PLATFORM_AMD__)
     if (dm_combine4_on() && peer_done_m == nullptr && n_embd % 4 == 0 && k <= 10) {
         cudaLaunchAttribute at[1];
         at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
@@ -319,7 +299,6 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
         if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
         return;
     }
-#endif  // the programmatic-dependent combine path
     dm_combine_kernel<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0,
                         static_cast<cudaStream_t>(stream)>>>(parts, peer_rows_m, cpu_rows_m, plan, weights, shared,
                                                              output, n_embd, int(k), peer_done_m, host_flag_m, ring,

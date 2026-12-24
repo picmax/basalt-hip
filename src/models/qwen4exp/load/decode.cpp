@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include <memory>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -22,7 +23,6 @@ int decode(Context& context) {
     auto& srcp = *context.srcp;
     auto& xcache = *context.xcache;
     auto& drive = *context.drive;
-    auto& routing = *context.routing;
     auto& gr = *context.gr;
     auto& d_emb = *context.d_emb;
     auto& d_next = *context.d_next;
@@ -48,6 +48,8 @@ int decode(Context& context) {
     auto& phase_tokens = *context.phase_tokens;
     auto& pool = *context.pool;
     auto& spec_pos = *context.spec_pos;
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> routing(nullptr, std::fclose);
+    int64_t route_records = 0;
 
     // ================================ SPECULATIVE DECODING ================================
     //
@@ -64,8 +66,19 @@ int decode(Context& context) {
                                  "--expert-cache and the token graph)");
             return 2;
         }
+        std::unique_ptr<void, decltype(&cudaFree)> route_dev(nullptr, cudaFree);
+        std::vector<uint8_t> route_host;
         basalt::core::Verifier ver;
         basalt::core::VerifyHits vh;
+        if (!o.dump_routing.empty()) {
+            routing.reset(std::fopen(o.dump_routing.c_str(), "wb"));
+            if (!routing) return fatal_start_error("cannot write " + o.dump_routing);
+            route_host.resize((size_t) g.n_layers * o.spec * ss.k * (sizeof(int32_t) + sizeof(float)));
+            void* ptr = nullptr;
+            if (cudaMalloc(&ptr, route_host.size()) != cudaSuccess) return fatal_start_error("cannot allocate the routing trace");
+            route_dev.reset(ptr);
+            vh.routing = (uint8_t*) ptr;
+        }
         vh.d_res = thits.d_res;
         vh.h_res = host_res.empty() ? nullptr : host_res.data();
         vh.cache_base = thits.cache_base;
@@ -96,14 +109,19 @@ int decode(Context& context) {
         int64_t swaps_total = 0;
         double ms_adapt = 0;
         cudaStream_t adapt_stream = nullptr;
-        if (!drive.d.usage.empty() && cudaStreamCreateWithFlags(&adapt_stream, cudaStreamNonBlocking) != cudaSuccess) {
-            basalt::log::error("basalt generate", "cannot create the refill stream");
-            return 1;
+        cudaEvent_t adapt_ev = nullptr;
+        if (!drive.d.usage.empty()) {
+            if (cudaStreamCreateWithFlags(&adapt_stream, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming) != cudaSuccess) {
+                if (adapt_ev != nullptr) cudaEventDestroy(adapt_ev);
+                if (adapt_stream != nullptr) cudaStreamDestroy(adapt_stream);
+                basalt::log::error("basalt generate", "cannot create the refill stream");
+                return 1;
+            }
         }
         // swaps in flight - (residency index, slot) admitted when adapt_ev has completed
         std::vector<std::pair<int32_t, int32_t>> pending;
-        cudaEvent_t adapt_ev = nullptr;
-        cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
+        bool adapt_ev_live = false;
         int64_t adapt_rounds = 0;   // counted here: `rounds` is declared below the adapt lambda
         auto apply_pending = [&](bool wait) {
             if (pending.empty()) return;
@@ -111,6 +129,7 @@ int decode(Context& context) {
             else if (cudaEventQuery(adapt_ev) != cudaSuccess) {
                 return;
             }
+            adapt_ev_live = false;
             src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
             for (const auto& [i, slot] : pending) {
                 host_res[(size_t) i] = slot;
@@ -120,6 +139,20 @@ int decode(Context& context) {
             if (d_res != nullptr)
                 res_put(d_res);
         };
+        auto cleanup_adapt = [&]() {
+            if (adapt_ev_live) {
+                apply_pending(true);
+                adapt_ev_live = false;
+            } else if (adapt_stream != nullptr) {
+                (void) cudaStreamSynchronize(adapt_stream);
+            }
+            if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }
+            if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
+        };
+        struct AdaptScopeExit {
+            decltype(cleanup_adapt)& fn;
+            ~AdaptScopeExit() { fn(); }
+        } adapt_guard{cleanup_adapt};
         // The VRAM tier follows the conversation.  Candidates are missing experts routed at least twice (decayed); each
         // is paired with its layer's least-routed resident expert and swapped when it was routed clearly more often.
         // Copies run between rounds, when the GPU is idle.
@@ -151,11 +184,22 @@ int decode(Context& context) {
                     swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
                 }
             }
+            {
+                const auto& lay_sw = basalt::kernels::cpu::expert_layout();
+                const uint64_t* soff = xcache.slot_offsets();
+                swaps.erase(std::remove_if(swaps.begin(), swaps.end(), [&](const Swap& s) {
+                    if (!lay_sw.has_per_expert(s.layer) || soff == nullptr) return false;
+                    const int32_t sl = host_res[(size_t) s.layer * g.n_expert + s.out];
+                    if (sl < 0) return true;
+                    const uint64_t cap = (sl + 1 < xcache.full_slots() ? soff[sl + 1] : (uint64_t) xcache.full_bytes()) - soff[sl];
+                    return lay_sw.blob_size(s.layer, s.in) > cap;
+                }), swaps.end());
+            }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
             if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
-            const auto copy_back = [&](int32_t layer, int32_t slot, uint8_t* dst) -> bool {
-                return cudaMemcpyAsync(dst, xcache.device_slot(slot),
-                                       (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer),
+            const auto copy_back = [&](int32_t layer, int32_t out, int32_t slot, uint8_t* dst) -> bool {
+                const size_t nbytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(layer, out);
+                return cudaMemcpyAsync(dst, xcache.device_slot(slot), nbytes,
                                        cudaMemcpyDeviceToHost, adapt_stream) == cudaSuccess;
             };
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, copy_back,
@@ -169,8 +213,12 @@ int decode(Context& context) {
                 const uint8_t* b = srcp->blob(s.layer, s.in);
                 // asynchronous: the copies run while the MTP drafts; the next window waits for them
                 if (slot < 0 || b == nullptr ||
-                    cudaMemcpyAsync(xcache.device_slot(slot), b, (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(s.layer),
+                    cudaMemcpyAsync(xcache.device_slot(slot), b, (size_t) basalt::kernels::cpu::expert_layout().blob_size(s.layer, s.in),
                                     cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
+                    if (!pending.empty()) {
+                        cudaEventRecord(adapt_ev, adapt_stream);
+                        adapt_ev_live = true;
+                    }
                     basalt::log::error("basalt generate", "an adaptive refill failed");
                     return false;
                 }
@@ -178,7 +226,10 @@ int decode(Context& context) {
                 srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
             }
-            if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
+            if (!swaps.empty()) {
+                cudaEventRecord(adapt_ev, adapt_stream);
+                adapt_ev_live = true;
+            }
             for (float& v : drive.d.usage) v *= o.adapt_decay;
             swaps_total += (int64_t) swaps.size();
             ms_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
@@ -188,7 +239,7 @@ int decode(Context& context) {
         int32_t x = (int32_t) tok;
         std::vector<int32_t> drafts((size_t) o.spec, 0);
         std::vector<float> dprob((size_t) o.spec, 1.0f);
-        basalt::core::DraftCumAdapt cum_adapt;
+        basalt::core::DraftCumAdapt cum_adapt(basalt::core::DraftCumTable::Mtp);
         std::vector<int64_t> window_hist((size_t) o.spec + 1, 0);
         // the first window is the last prompt token alone (it produces the first generated token and the MTP's
         // first cell)
@@ -196,7 +247,8 @@ int decode(Context& context) {
         std::vector<int32_t> window((size_t) o.spec), outv((size_t) o.spec);
         std::vector<int64_t> accepted_hist((size_t) o.spec, 0);
         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
-        const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+        // the MTP's window: the chain (kMtpChainMax) bounds it; a wide --spec leaves the rest to the lookup
+        const int S_mtp = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, std::min(o.spec, basalt::core::kMtpChainMax));
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         if (use_mtp && !mtp.prewarm(err)) {
             basalt::log::error("basalt", "mtp: capturing the draft graphs failed: %s", err.c_str());
@@ -217,7 +269,7 @@ int decode(Context& context) {
             int T = S_mtp;
             if (use_mtp) {
                 T = 1;
-                while (T < S_mtp && basalt::core::draft_keep(dprob.data(), T - 1, cum_adapt.th())) ++T;
+                while (T < S_mtp && cum_adapt.keep(dprob.data(), T - 1)) ++T;
             }
             if (first_window) T = 1;
             bool from_sfx = false;
@@ -281,10 +333,29 @@ int decode(Context& context) {
             ++accepted_hist[(size_t) a];
             if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
             bool eos = false;
+            const size_t before = produced.size();
             for (int i = 0; i <= a && (int64_t) produced.size() < o.max_new && !eos; ++i) {
                 produced.push_back(outv[(size_t) i]);
                 if (o.suffix_draft > 0) sfx.append(outv[(size_t) i]);
                 eos = o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
+            }
+            if (routing) {
+                const size_t row = (size_t) ss.k * sizeof(int32_t), span = T * row;
+                bool ok = cudaMemcpy(route_host.data(), route_dev.get(), 2 * g.n_layers * span, cudaMemcpyDeviceToHost) == cudaSuccess;
+                // Emit only committed positions, in the same order as single-token decoding.
+                for (size_t i = 0; ok && i < produced.size() - before; ++i) {
+                    for (int32_t l = 0; ok && l < g.n_layers; ++l) {
+                        const int32_t header[] = {l, (int32_t) ss.k};
+                        const uint8_t* ids = route_host.data() + 2 * l * span + i * row;
+                        ok = std::fwrite(header, sizeof header, 1, routing.get()) == 1 &&
+                             std::fwrite(ids, row, 1, routing.get()) == 1 && std::fwrite(ids + span, row, 1, routing.get()) == 1;
+                        if (ok) ++route_records;
+                    }
+                }
+                if (!ok) {
+                    if (adapt_thr.joinable()) adapt_thr.join();
+                    return fatal_start_error("cannot write the routing trace");
+                }
             }
             if (eos) {
                 if (adapt_thr.joinable()) adapt_thr.join();
@@ -327,9 +398,8 @@ int decode(Context& context) {
     }
 
     if (routing != nullptr) {
-        std::fclose(routing);
-        drive.routing = nullptr;
-        cli::print_routing_dump(o.dump_routing, drive.calls);
+        if (std::fclose(routing.release()) != 0) return fatal_start_error("cannot finish the routing trace");
+        cli::print_routing_dump(o.dump_routing, route_records);
     }
     if (o.stage_timing) basalt::core::stage_timing_report(g.n_layers);
 

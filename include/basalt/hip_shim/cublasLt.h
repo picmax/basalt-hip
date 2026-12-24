@@ -58,4 +58,43 @@ using cudaDataType_t = hipDataType;
 #define CUBLAS_DEFAULT_MATH HIPBLAS_DEFAULT_MATH
 #define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
 
+
+// Extended surface used by the 0.11 tree
+using cudaDataType = hipDataType;
+using cublasLtPointerMode_t = hipblasLtPointerMode_t;
+#define cublasSetPointerMode hipblasSetPointerMode
+#define cublasSetPointerMode_v2 hipblasSetPointerMode
+#define cublasGetPointerMode hipblasGetPointerMode
+#define CUBLAS_POINTER_MODE_DEVICE HIPBLAS_POINTER_MODE_DEVICE
+#define CUBLAS_POINTER_MODE_HOST HIPBLAS_POINTER_MODE_HOST
+#define CUBLASLT_POINTER_MODE_DEVICE HIPBLASLT_POINTER_MODE_DEVICE
+#define CUBLASLT_MATMUL_DESC_POINTER_MODE HIPBLASLT_MATMUL_DESC_POINTER_MODE
+#define CUBLASLT_MATMUL_DESC_TRANSA HIPBLASLT_MATMUL_DESC_TRANSA
+#define CUBLASLT_MATMUL_DESC_TRANSB HIPBLASLT_MATMUL_DESC_TRANSB
+#define CUBLASLT_MATMUL_DESC_EPILOGUE HIPBLASLT_MATMUL_DESC_EPILOGUE
+#define CUBLASLT_EPILOGUE_DEFAULT HIPBLASLT_EPILOGUE_DEFAULT
+#define CUBLASLT_MATMUL_ALGO_CONFIG_SPLITK_NUM HIPBLASLT_MATMUL_ALGO_CONFIG_SPLITK_NUM
+#define CUBLASLT_MATMUL_ALGO_CONFIG_REDUCTION_SCHEME HIPBLASLT_MATMUL_ALGO_CONFIG_REDUCTION_SCHEME
+#define cublasLtMatmulAlgoCheck hipblasLtMatmulAlgoCheck
+#define cublasLtMatmulAlgoConfigGetAttribute hipblasLtMatmulAlgoConfigGetAttribute
+#define cublasLtMatmulDescDestroy hipblasLtMatmulDescDestroy
+#define cublasLtMatrixLayoutDestroy hipblasLtMatrixLayoutDestroy
+#define cublasLtMatmulPreferenceDestroy hipblasLtMatmulPreferenceDestroy
+#define cublasLtMatmulGetAlgo hipblasLtMatmulGetAlgo
+#define cublasHgetrsBatched hipblasHgetrsBatched
+#define cublasSgemm_v2 hipblasSgemm
+#define cublasSgemm hipblasSgemm
+#define cublasHgemm hipblasHgemm
+#define cublasGemmStridedBatchedEx hipblasGemmStridedBatchedEx
+#define cublasCreate_v2 hipblasCreate
+#define cublasDestroy_v2 hipblasDestroy
+#define cublasSetStream_v2 hipblasSetStream
+#define cublasSetWorkspace_v2 hipblasSetWorkspace
+#define cublasGetProperty hipblasGetProperty
+using cublasMath_t = hipblasMath_t;
+using cublasPointerMode_t = hipblasPointerMode_t;
+using cublasComputeType_t = hipblasComputeType_t;
+using cublasGemmAlgo_t = hipblasGemmAlgo_t;
+using libraryPropertyType = hipblasProperty;
+
 #endif  // __HIP_PLATFORM_AMD__

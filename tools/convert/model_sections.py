@@ -15,7 +15,9 @@ import pathlib
 import re
 import struct
 import sys
+import warnings
 from collections import deque
+from uuid import uuid4
 
 import numpy as np
 import os
@@ -24,19 +26,73 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 import ggufq  # noqa: E402
-from arch import for_architecture  # noqa: E402
+from arch import REGISTRY, for_architecture  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
+from model_file import ModelWriter  # noqa: E402
+from quant_codecs import (IQ4_NL_TABLE, Q6K_BLOCK, Q6K_BYTES, _FP8_E4M3_TABLE, _IQ4_NL_LANES,  # noqa: F401
+                         _IQ4_NL_MID, _bf16_to_f32, fp8_e4m3_table, iq4_nl, q2_0, q6_k, q8_0)
 
 
 class ConvertError(Exception):
     """An input that cannot be converted; the message says why."""
 
 
+def stage_pack(out: pathlib.Path) -> tuple[pathlib.Path, ModelWriter]:
+    """Give each converter its own staging file on the output filesystem."""
+    partial = out.with_name(f".{out.name}.{uuid4().hex}.partial")
+    try:
+        return partial, ModelWriter(str(partial), exclusive=True)
+    except FileExistsError:
+        raise                                  # this file belongs to someone else
+    except OSError:
+        partial.unlink(missing_ok=True)
+        raise
+
+
+def publish_pack(partial: pathlib.Path, out: pathlib.Path, force: bool) -> None:
+    """Publish a complete pack atomically and respect --force even when another writer finished first. Any failure but
+    a refused overwrite leaves the finished pack under its staging name."""
+    try:
+        if force:
+            os.replace(partial, out)
+        elif os.name == "nt":
+            os.rename(partial, out)             # Windows refuses to replace an existing destination
+        else:
+            try:
+                os.link(partial, out)           # create the destination name only if it is still absent
+            except FileExistsError:
+                raise
+            except OSError:                     # no hard links here, which filesystems report with different errors
+                _claim_and_move(partial, out)
+    except OSError as e:
+        # a rename over an existing file can report "exists" too: only a name that is really taken is a refusal
+        if isinstance(e, FileExistsError) and not force and os.path.lexists(out):
+            partial.unlink(missing_ok=True)
+            raise SystemExit(f"convert: {out} exists (use --force to overwrite)") from None
+        raise SystemExit(f"convert: cannot publish {out}: {e}; the finished file is kept as {partial}") from e
+    partial.unlink(missing_ok=True)
+
+
+def _claim_and_move(partial: pathlib.Path, out: pathlib.Path) -> None:
+    """Claim the name with an exclusive create, then move the pack over the empty claim: two writers without --force
+    cannot both get the name, but a reader can see the empty file for a moment."""
+    open(out, "xb").close()
+    try:
+        os.replace(partial, out)
+    except BaseException:
+        if out.stat().st_size == 0:             # still the claim, not a pack that a writer with --force put there
+            out.unlink()
+        raise
+
+
 FLOAT = {"BF16", "F32", "F16"}
 ROLES = ("gate", "up", "down")
 ALIGN = 64                      # between the tensors of `dense`
 EXPERT_RE = re.compile(r"^blk\.\d+\.ffn_(gate|up|down|gate_up)_exps\.(weight|scale|input_scale)$")
-KIND = {"BF16": "4", "F16": "5", "F32": "2", "Q8_0": "8"}
+EXPERT_ANY_RE = re.compile(r"^blk\.\d+\.ffn_(gate|up|down|gate_up)_exps\.")
+STANDARD_META_PREFIXES = frozenset({"general", "tokenizer", "split", "quantize", "imatrix"})
+UNSUPPORTED_META_PREFIXES = frozenset({"macaq"})
+KIND = {"BF16": "4", "F16": "5", "F32": "2"}
 QWEN = for_architecture("qwen4exp")
 
 
@@ -93,12 +149,40 @@ class SourceModel:
         self.files = [GGUFFile(p) for p in self.paths]
         self.sizes = [p.stat().st_size for p in self.paths]
         check_split(self.files)
+        arch_name = self.files[0].metadata.get("general.architecture")
+        arch = for_architecture(arch_name)
+        allowed_prefixes = STANDARD_META_PREFIXES | {arch.name} | \
+            ({name for name, registered in REGISTRY.items() if registered is arch}) | \
+            ({arch_name} if isinstance(arch_name, str) and arch_name else set())
+        foreign_arch_prefixes = set(REGISTRY) - allowed_prefixes
+        warned_meta_prefixes = set()
+        for p, g in zip(self.paths, self.files):
+            unknown_keys = []
+            unknown_prefixes = set()
+            for key in g.metadata:
+                prefix = key.split(".", 1)[0]
+                if prefix in allowed_prefixes:
+                    continue
+                if prefix in foreign_arch_prefixes or prefix in UNSUPPORTED_META_PREFIXES:
+                    unknown_keys.append(key)
+                else:
+                    unknown_prefixes.add(prefix)
+            if unknown_keys:
+                unknown_keys.sort()
+                shown = ", ".join(unknown_keys[:4]) + (f", and {len(unknown_keys) - 4} more" if len(unknown_keys) > 4 else "")
+                raise ConvertError(f"{p.name}: unsupported GGUF metadata ({shown})")
+            for prefix in sorted(unknown_prefixes - warned_meta_prefixes):
+                warnings.warn(f"{p.name}: unrecognized GGUF metadata prefix {prefix!r} is preserved in gguf_kv "
+                              "but is not interpreted by the converter", UserWarning, stacklevel=2)
+                warned_meta_prefixes.add(prefix)
         self.size_of = size_of or (lambda name, t: t.expected_bytes())
-        self._maps: dict[pathlib.Path, np.ndarray] = {}
+        self._handles: dict[pathlib.Path, object] = {}   # one raw read handle per shard, opened on first read
         self.where: dict[str, tuple] = {}
         self.short: set[str] = set()
         for p, g, size in zip(self.paths, self.files, self.sizes):
             for t in g.tensors:
+                if EXPERT_ANY_RE.match(t.name) and not EXPERT_RE.match(t.name):
+                    raise ConvertError(f"{p.name}: unsupported expert tensor {t.name}")
                 n = self.size_of(t.name, t)
                 if n is not None and g.data_start + t.offset + n > size and t.name in described:
                     self.short.add(t.name)
@@ -112,12 +196,32 @@ class SourceModel:
         return self.bytes_len(name, self.size_of(name, self.where[name][1]))
 
     def bytes_len(self, name: str, n: int) -> np.ndarray:
-        """The tensor's raw bytes, the first `n` of them (a row type larger than the GGUF's block geometry)."""
+        """The tensor's raw bytes, the first `n` of them (a row type larger than the GGUF's block geometry).
+        Reads the range into a fresh buffer through one cached raw handle per shard: a process-lifetime
+        memmap keeps the pages it faults charged to the process, while a read through a raw handle leaves
+        them in the file cache, which the OS counts as available. Call sites are single-threaded."""
         g, t, p = self.where[name]
-        if p not in self._maps:
-            self._maps[p] = np.memmap(p, dtype=np.uint8, mode="r")
-        a = g.data_start + t.offset
-        return self._maps[p][a:a + n]
+        h = self._handles.get(p)
+        if h is None:
+            h = self._handles[p] = open(p, "rb", buffering=0)
+        buf = bytearray(n)
+        mv = memoryview(buf)
+        h.seek(g.data_start + t.offset)
+        at = 0
+        while at < n:
+            r = h.readinto(mv[at:])
+            if not r:
+                raise ConvertError(f"{p.name}: ends at {at} of {n} bytes for {name}")
+            at += r
+        out = np.frombuffer(buf, dtype=np.uint8)
+        out.setflags(write=False)
+        return out
+
+    def close(self) -> None:
+        """Release the shard handles (idempotent)."""
+        for h in self._handles.values():
+            h.close()
+        self._handles.clear()
 
     def abs_range(self, name: str):
         """(shard path, absolute offset, size) of a tensor's bytes."""
@@ -186,26 +290,20 @@ def convert_tensor(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool
         rec.update(exact=bool(np.array_equal(got, values)),
                    max_abs_err=float(np.max(np.abs(got.astype(np.float64) - values))) if values.size else 0.0)
         return "4", data, len(data), rec
-    if form == "Q8_0":
-        # requantization to the block format the engine reads (Q8_0: fp16 d per 32 values, ggml's rounding)
-        if type_name != "Q8_0" and not compat_bf16:
-            return f"{name} is {type_name}, but the engine reads Q8_0; use --compat-bf16 (requantizes once)"
-        data = q8_0(values)
-        q = _dequantize(np.frombuffer(data, dtype=np.uint8), "Q8_0")
-        rec.update(method="%s->q8_0 requantized once (--compat-bf16)" % type_name.lower(),
-                   exact=False, max_abs_err=float(np.max(np.abs(q.astype(np.float64) - values))) if values.size else 0.0)
-        return "8", bytes(data), len(data), rec
     if form == "F16":
-        if type_name != "F32" and not compat_bf16:
+        if type_name not in ("F32", "BF16") and not compat_bf16:
             return f"{name} is {type_name}, but the engine reads F16; use --compat-bf16 (rounds to nearest-even)"
         h = f16_values(values, name)
         err = float(np.max(np.abs(h.astype(np.float64) - values))) if values.size else 0.0
         rec.update(exact=bool(np.array_equal(h.astype(np.float32), values)), max_abs_err=err)
+        if type_name == "BF16" and not compat_bf16 and not rec["exact"]:
+            return f"{name} is BF16 with values F16 cannot hold exactly; use --compat-bf16 (rounds to nearest-even)"
         if type_name == "F32":
             # stored as F32 (index kind 3); the loader narrows to F16
             rec.update(method="f32->f16 by the loader (index kind 3, round-to-nearest-even)")
             return "3", raw.tobytes(), raw.nbytes // 2, rec
-        rec.update(method="%s->f16 round-to-nearest-even (--compat-bf16)" % type_name.lower())
+        rec.update(method=("%s->f16, every value exact (a BF16 conv weight)" if rec["exact"] and not compat_bf16
+                           else "%s->f16 round-to-nearest-even (--compat-bf16)") % type_name.lower())
         data = h.astype("<f2").tobytes()
         return "5", data, len(data), rec
     # form == "F32"
@@ -243,8 +341,7 @@ class Dense:
                 continue
             form = arch.form_of(name)
             # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16)
-            native = (t.type_name not in FLOAT and arch.native(name, t.type_name)) or \
-                bool(getattr(arch, "all_in_gguf", False))
+            native = t.type_name not in FLOAT and arch.native(name, t.type_name)
             # a row gives the first dimension and the rest flattened; meta.tensors has a served tensor's own shape
             if t.type_name not in FLOAT and not native and not compat_bf16:
                 problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
@@ -312,68 +409,23 @@ class Experts:
         if any(int(T["blk.%d.ffn_gate_inp.weight" % l].shape[1]) != self.n_expert for l in self.layers):
             raise ConvertError("the routers disagree on the expert count; a per-layer pruned model cannot be converted")
         self.layout = []
-        self.fused = set()          # layers whose gate and up rows share one interleaved tensor
         offset = 0
         for l in self.layers:
             names = ["blk.%d.ffn_%s_exps.weight" % (l, r) for r in ROLES]
-            if all(n in T for n in names):
-                ts = [T[n] for n in names]
-                if any(t.expected_bytes() is None or len(t.shape) != 3 or int(t.shape[2]) != self.n_expert for t in ts):
-                    raise ConvertError("layer %d: an expert tensor is not [*, *, %d] of whole blocks" % (l, self.n_expert))
-                per = [t.expected_bytes() // self.n_expert for t in ts]
-                blob = sum(per)
-                self.layout.append((l, ts[0].type_id, ts[2].type_id, offset, blob, names, ts[1].type_id))
-                offset += blob * self.n_expert
-                continue
-            # One interleaved gate_up tensor (the unsloth UD GGUF): rows are gate, up, gate, up, ... Basalt's NVFP4
-            # blob wants them grouped -- gate rows, then up rows, then down -- with the per-expert FP32 tail.
-            gu, dn = "blk.%d.ffn_gate_up_exps.weight" % l, "blk.%d.ffn_down_exps.weight" % l
-            gs, ds = "blk.%d.ffn_gate_up_exps.scale" % l, "blk.%d.ffn_down_exps.scale" % l
-            if gu not in T or dn not in T:
+            if any(n not in T for n in names):
                 raise ConvertError("layer %d: missing %s" % (l, ", ".join(n for n in names if n not in T)))
-            g, d = T[gu], T[dn]
-            if g.type_id != d.type_id:
-                raise ConvertError("%s is type %d and %s is type %d; one blob needs one type"
-                                   % (gu, g.type_id, dn, d.type_id))
-            if g.type_id not in FUSED_TYPES:
-                raise ConvertError("%s is type %d: the interleaved gate_up experts are supported as NVFP4 (40), "
-                                   "Q8_0 (8) or BF16 (30)" % (gu, g.type_id))
-            for n, t in ((gu, g), (dn, d)):
-                if len(t.shape) != 3 or int(t.shape[2]) != self.n_expert:
-                    raise ConvertError("%s is not [*, *, %d]" % (n, self.n_expert))
-            h, two_ff = int(g.shape[0]), int(g.shape[1])
-            ff = two_ff // 2
-            if two_ff != 2 * ff or int(d.shape[0]) != ff or int(d.shape[1]) != h:
-                raise ConvertError("layer %d: gate_up is [%d, %d] and down is [%d, %d]; not one expert blob shape"
-                                   % (l, h, two_ff, int(d.shape[0]), int(d.shape[1])))
-            if g.type_id == NVFP4:
-                names_f = (gu, dn, gs, ds)
-                for n in (gs, ds):
-                    if n not in T or tuple(T[n].shape) != (self.n_expert,):
-                        raise ConvertError("%s: one F32 scale per expert is needed beside the NVFP4 gate_up" % n)
-            else:
-                names_f = (gu, dn)
-            out_type = 40 if (g.type_id == 8 and NVFP4_FOR_Q8_EXPERTS) else g.type_id
-            per_gu = 2 * ff * fused_row_bytes(out_type, h)
-            per_dn = h * fused_row_bytes(out_type, ff)
-            src_gu = 2 * ff * fused_row_bytes(g.type_id, h)
-            src_dn = h * fused_row_bytes(g.type_id, ff)
-            if g.expected_bytes() // self.n_expert != src_gu or d.expected_bytes() // self.n_expert != src_dn:
-                raise ConvertError("layer %d: the %d-byte blocks do not cover %d values of hidden size"
-                                   % (l, g.type_id, h))
-            self.fused.add(l)
-            blob = per_gu + per_dn + FUSED_TYPES[out_type][2]
-            self.layout.append((l, out_type, out_type, offset, blob, names_f, out_type))
+            ts = [T[n] for n in names]
+            if any(t.expected_bytes() is None or len(t.shape) != 3 or int(t.shape[2]) != self.n_expert for t in ts):
+                raise ConvertError("layer %d: an expert tensor is not [*, *, %d] of whole blocks" % (l, self.n_expert))
+            per = [t.expected_bytes() // self.n_expert for t in ts]
+            blob = sum(per)
+            self.layout.append((l, ts[0].type_id, ts[2].type_id, offset, blob, names, ts[1].type_id))
             offset += blob * self.n_expert
         self.total = offset
 
     def layout_text(self) -> bytes:
-        """v6 when the experts are NVFP4 blobs with the FP32 tail; v5 otherwise; v7 (a sixth column, the up rows'
-            type) only when a layer's gate and up differ in type, so every other model stays readable by engines
-            from before v7."""
-        if self.fused and any(gt == NVFP4 for _, gt, _, _, _, _, _ in self.layout):
-            return nvfp4_layout_text(self.n_expert, self.total,
-                                     [(l, gt, dt, off, blob) for l, gt, dt, off, blob, _, _ in self.layout])
+        """v5; v7 (a sixth column, the up rows' type) only when a layer's gate and up differ in type, so every other
+            model stays readable by engines from before v7."""
         mixed = any(gt != ut for _, gt, _, _, _, _, ut in self.layout)
         if not mixed:
             head = ("# experts v5: layer gu_type d_type offset blob_bytes (n_expert %d, total %d)\n"
@@ -388,78 +440,13 @@ class Experts:
     def chunks(self, group: int = 32):
         """The blobs layer by layer, `group` experts at a time: each expert is [gate | up | down] of its slices."""
         for l, gt, dt, off, blob, names, _ in self.layout:
-            if l in self.fused:
-                yield from self._fused_chunks(names, group)
-                continue
             arrays = [self.model.bytes(n).reshape(self.n_expert, -1) for n in names]
             for s in range(0, self.n_expert, group):
                 yield np.concatenate([a[s:s + group] for a in arrays], axis=1).tobytes()
 
-    def _fused_chunks(self, names, group: int):
-        """One interleaved gate_up tensor split back into gate rows then up rows, with the FP32 tail after down."""
-        gu, dn = names[0], names[1]
-        T = {n: w[1] for n, w in self.model.where.items()}
-        ty = T[gu].type_id
-        h, two_ff = int(T[gu].shape[0]), int(T[gu].shape[1])
-        ff = two_ff // 2
-        rb_h, rb_ff = fused_row_bytes(ty, h), fused_row_bytes(ty, ff)
-        g = np.asarray(self.model.bytes(gu)).reshape(self.n_expert, 2 * ff, rb_h)
-        d = np.asarray(self.model.bytes(dn)).reshape(self.n_expert, h, rb_ff)
-        s_gu = s_dn = None
-        if len(names) == 4:                      # NVFP4: one FP32 scale per expert, repeated for gate and up
-            s_gu = np.asarray(self.model.bytes(names[2]), dtype=np.uint8).view("<f4")
-            s_dn = np.asarray(self.model.bytes(names[3]), dtype=np.uint8).view("<f4")
-            if not (np.isfinite(s_gu).all() and np.isfinite(s_dn).all() and (s_gu > 0).all() and (s_dn > 0).all()):
-                raise ConvertError("a per-expert NVFP4 scale is not finite and positive")
-        nvfp4_out = ty == 8 and NVFP4_FOR_Q8_EXPERTS
-        for s in range(0, self.n_expert, group):
-            out = []
-            for e in range(s, min(s + group, self.n_expert)):
-                if nvfp4_out:
-                    gb, gs_g = _q8_to_nvfp4(g[e], 2 * ff, h)
-                    db, gs_d = _q8_to_nvfp4(d[e], h, ff)
-                    out.append(gb)
-                    out.append(db)
-                    out.append(np.array([gs_g, gs_g, gs_d, 0.0], dtype="<f4").tobytes())
-                else:
-                    half = g.shape[1] // 2
-                    out.append(g[e, :half].tobytes())    # gate: the first half of gate_up
-                    out.append(g[e, half:].tobytes())    # up:   the second half
-                    out.append(d[e].tobytes())
-                    if s_gu is not None:
-                        out.append(np.array([s_gu[e], s_gu[e], s_dn[e], 0.0], dtype="<f4").tobytes())
-            yield b"".join(out)
-
 
 NVFP4 = 40
 NVFP4_TAIL = 16          # per expert, after down: FP32 {s_gate, s_up, s_down, 0}
-# ggml type -> (values a block, bytes a block, tail). 30 is BF16: one 2-byte "block" per value, no tail, so a
-# BF16 expert layer stays lossless in the blob (the UD GGUFs upsize 4 of their 24 MoE layers to BF16).
-FUSED_TYPES = {40: (64, 36, NVFP4_TAIL), 8: (32, 34, 0), 30: (1, 2, 0)}
-# Q8_0 expert layers can be rounded to NVFP4 on the way into the blob (the engine's Q8_0-MoE path does not serve
-# this model correctly; this is a diagnostic switch, not a default)
-NVFP4_FOR_Q8_EXPERTS = False
-
-
-def _q8_to_nvfp4(slab: np.ndarray, rows: int, cols: int):
-    """One expert's Q8_0 rows -> NVFP4 blocks in Basalt's layout, with the tensor scale that goes in the tail."""
-    import checkpoint as C
-    import checkpoint_qwen35 as Q
-    b = np.asarray(slab, dtype=np.uint8).reshape(rows, cols // 32, 34)
-    d = b[:, :, :2].copy().view("<f2").astype(np.float32)
-    q = b[:, :, 2:].view(np.int8).astype(np.float32)
-    x = (q * d).reshape(rows, cols).astype(np.float32)
-    gs = Q.fp4q_global(float(np.abs(x).max()))
-    codes, sc = Q.fp4q_rows(x, gs)
-    return C.nvfp4_rows(codes, sc).tobytes(), gs
-
-
-def fused_row_bytes(type_id: int, n: int) -> int:
-    """Bytes of one row of `n` values in a block-quantized expert tensor."""
-    values, block, _ = FUSED_TYPES[type_id]
-    if n % values:
-        raise ConvertError("a row of %d values is not whole %d-value blocks" % (n, values))
-    return n // values * block
 
 
 def nvfp4_row_bytes(n: int) -> int:
@@ -483,89 +470,6 @@ MTP_Q8 = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", 
           "self_attn.v_proj.weight", "self_attn.o_proj.weight", "self_attn.indexer.index_qk_proj.weight",
           "mlp.shared_expert.gate_proj.weight", "mlp.shared_expert.up_proj.weight",
           "mlp.shared_expert.down_proj.weight"}
-
-
-_Q2_0_FACTORS = np.linspace(0.5, 1.0, 17, dtype=np.float32)
-
-
-def q2_0(x: np.ndarray) -> np.ndarray:
-    """Float32 values in blocks of 64 -> Q2_0 blocks (fp16 d, 16 bytes of 2-bit codes, code = q + 1, four per byte).
-        The block scale minimizes squared error over {-1, 0, 1, 2} x d (the ggml reference uses d = max|w| and never the +2 level)."""
-    x = np.asarray(x, dtype=np.float32).reshape(-1, 64)
-    nb = x.shape[0]
-    if nb == 0:
-        return np.empty(0, dtype=np.uint8)
-    out = np.empty((nb, 18), dtype=np.uint8)
-    step = min(nb, 2048)
-    buf = np.empty((step, 64), dtype=np.float32)
-    d_buf = np.empty((step, 1), dtype=np.float32)
-    err_buf = np.empty((step, 1), dtype=np.float32)
-    zero, one, lo, hi = np.float32(0.0), np.float32(1.0), np.float32(-1.0), np.float32(2.0)
-    for i in range(0, nb, step):
-        j = min(i + step, nb)
-        n = j - i
-        xc, bc, dc, ec = x[i:j], buf[:n], d_buf[:n], err_buf[:n]
-        np.abs(xc, out=bc)
-        amax = bc.max(axis=1, keepdims=True)
-        best_err = np.full((n, 1), np.inf, dtype=np.float32)
-        best_d = np.zeros_like(amax)
-        for f in _Q2_0_FACTORS:                                  # scale search range: amax/2 .. amax
-            np.multiply(amax, f, out=dc)
-            inv = np.where(dc > zero, one / np.where(dc > zero, dc, one), zero)
-            np.multiply(xc, inv, out=bc)
-            np.rint(bc, out=bc)
-            np.clip(bc, lo, hi, out=bc)
-            np.multiply(bc, dc, out=bc)
-            np.subtract(bc, xc, out=bc)
-            np.square(bc, out=bc)
-            bc.sum(axis=1, keepdims=True, out=ec)
-            better = ec < best_err
-            np.copyto(best_err, ec, where=better)
-            np.copyto(best_d, dc, where=better)
-        d16 = best_d.astype(np.float16)
-        dc[:] = d16.astype(np.float32)                           # quantize against the stored (fp16) scale
-        inv = np.where(dc > zero, one / np.where(dc > zero, dc, one), zero)
-        np.multiply(xc, inv, out=bc)
-        np.rint(bc, out=bc)
-        np.clip(bc, lo, hi, out=bc)
-        np.add(bc, one, out=bc)
-        c = bc.astype(np.uint8).reshape(n, 16, 4)
-        out[i:j, :2] = d16.view(np.uint8).reshape(n, 2)
-        out[i:j, 2:] = c[:, :, 0] | (c[:, :, 1] << np.uint8(2)) | (c[:, :, 2] << np.uint8(4)) | (c[:, :, 3] << np.uint8(6))
-    return out.reshape(-1)
-
-
-def q8_0(x: np.ndarray) -> bytes:
-    """ggml's reference rounding over rows of a float32 array: blocks of 32, fp16 d = amax / 127."""
-    b = np.asarray(x, dtype=np.float32).reshape(-1, 32)
-    nb = b.shape[0]
-    if nb == 0:
-        return b""
-    out = np.empty((nb, 34), dtype=np.uint8)
-    step = min(nb, 4096)
-    v = np.empty((step, 32), dtype=np.float32)
-    a = np.empty((step, 32), dtype=np.float32)
-    zero, one, half, c127 = np.float32(0.0), np.float32(1.0), np.float32(0.5), np.float32(127.0)
-    for i in range(0, nb, step):
-        j = min(i + step, nb)
-        n = j - i
-        bc, vc, ac = b[i:j], v[:n], a[:n]
-        np.abs(bc, out=vc)
-        d = vc.max(axis=1) / c127
-        inv = np.where(d > zero, one / np.where(d > zero, d, one), zero).astype(np.float32)
-        np.multiply(bc, inv[:, None], out=vc)
-        np.abs(vc, out=ac)
-        np.add(ac, half, out=ac)
-        np.floor(ac, out=ac)
-        np.sign(vc, out=vc)
-        np.multiply(vc, ac, out=vc)
-        out[i:j, :2] = d.astype(np.float16).view(np.uint8).reshape(n, 2)
-        out[i:j, 2:] = vc.astype(np.int8).view(np.uint8)
-    return out.tobytes()
-
-
-def _bf16_to_f32(u16: np.ndarray) -> np.ndarray:
-    return (u16.astype(np.uint32) << 16).view(np.float32)
 
 
 def mtp_blob(gu: np.ndarray, dn: np.ndarray) -> bytes:
@@ -615,6 +519,12 @@ class Mtp:
         for n in MTP_EXPERTS:
             if n not in self.manifest:
                 raise ConvertError(f"{mf}: tensor {n} is missing")
+        # the draft layer's geometry (experts, ff, hidden) is the source's, read from its gate_up shape
+        self.ne, self.ff, self.h = MTP_NE, MTP_FF, MTP_H
+        gu_shape = self.manifest[MTP_EXPERTS[0]].get("shape") or []
+        if (len(gu_shape) == 3 and gu_shape[0] > 0 and gu_shape[1] > 0 and gu_shape[2] > 0
+                and gu_shape[1] % 2 == 0 and gu_shape[2] % 64 == 0 and (gu_shape[1] // 2) % 64 == 0):
+            self.ne, self.ff, self.h = int(gu_shape[0]), int(gu_shape[1]) // 2, int(gu_shape[2])
         self.dense_lines: list[str] = []
         self.dense_bytes = 0
 
@@ -673,15 +583,15 @@ class Mtp:
 
     @property
     def expert_bytes(self) -> int:
-        return MTP_NE * 3 * (MTP_H * MTP_FF * 18 // 64)
+        return self.ne * 3 * (self.h * self.ff * 18 // 64)
 
     def expert_chunks(self, pool=None, depth: int = 16):
-        """512 blobs, one per expert; each expert is quantized to Q2_0 on its own, so the memory stays small."""
+        """One blob per expert; each expert is quantized to Q2_0 on its own, so the memory stays small."""
         gu_t, dn_t = (self.manifest[n] for n in MTP_EXPERTS)
-        if gu_t["shape"] != [MTP_NE, 2 * MTP_FF, MTP_H] or dn_t["shape"] != [MTP_NE, MTP_H, MTP_FF]:
+        if gu_t["shape"] != [self.ne, 2 * self.ff, self.h] or dn_t["shape"] != [self.ne, self.h, self.ff]:
             raise ConvertError(f"unexpected drafter expert shapes {gu_t['shape']} {dn_t['shape']}")
         gu_path, dn_path = str(self.src / gu_t["file"]), str(self.src / dn_t["file"])
-        jobs = ((gu_path, dn_path, MTP_H, MTP_FF, e) for e in range(MTP_NE))
+        jobs = ((gu_path, dn_path, self.h, self.ff, e) for e in range(self.ne))
         if pool is not None:
             yield from bounded_imap(pool, _mtp_expert_job, jobs, depth)
             return
@@ -704,22 +614,21 @@ def draft_vocab_bytes(path, n_vocab: int | None = None) -> bytes:
 PLE_DIM = 160
 
 
-def _build_fp8_e4m3_table() -> np.ndarray:
-    """All 256 E4M3 (finite-only, bias 7) codes as float32; the two NaN codes are NaN."""
-    b = np.arange(256)
-    sign = np.where(b >> 7, -1.0, 1.0)
-    e, m = (b >> 3) & 15, b & 7
-    v = np.where(e == 0, m / 8.0 * 2.0 ** -6, (1 + m / 8.0) * 2.0 ** (e.astype(np.float64) - 7))
-    v = np.where((e == 15) & (m == 7), np.nan, v)
-    return (sign * v).astype(np.float32)
+PLE_ROW_BLOCK_BYTES = {"iq4_nl": 18, "q8_0": 34}    # a row of `dim` values is dim / 32 of these (90 and 170 at 160)
+PLE_TYPES = {"iq4_nl": ("IQ4_NL", 20), "q8_0": ("Q8_0", 8)}
+# how each PLE row format is reached from a checkpoint's FP8 codes, as the pack's conversion record states it
+PLE_FP8_METHOD = {"q8_0": "blocks of 32 (ggml reference rounding)",
+                  "iq4_nl": "blocks of 32 (signed scale, best of 16 by weighted least squares, ggml quantize_iq4_nl)"}
 
 
-_FP8_E4M3_TABLE = _build_fp8_e4m3_table()
-
-
-def fp8_e4m3_table() -> np.ndarray:
-    """All 256 E4M3 (finite-only, bias 7) codes as float32; the two NaN codes are NaN."""
-    return _FP8_E4M3_TABLE.copy()
+def fp8_rows_to_iq4_nl(raw: np.ndarray, scale: float) -> bytes:
+    """Rows of PLE_DIM FP8 codes times the tensor's scale -> IQ4_NL rows (5 blocks of 18 bytes each)."""
+    with np.errstate(invalid="ignore", over="ignore"):
+        lut = _FP8_E4M3_TABLE * np.float32(scale)
+    flat = raw.reshape(-1)
+    if (~np.isfinite(lut))[flat].any():
+        raise ConvertError("the FP8 table holds a non-finite value")
+    return iq4_nl(lut[flat])
 
 
 def fp8_rows_to_q8_0(raw: np.ndarray, scale: float) -> bytes:
@@ -733,9 +642,9 @@ def fp8_rows_to_q8_0(raw: np.ndarray, scale: float) -> bytes:
 
 
 def _ple_job(args):
-    path, off, rows, scale = args
-    raw = np.fromfile(path, dtype=np.uint8, count=rows * PLE_DIM, offset=off)
-    return fp8_rows_to_q8_0(raw, scale)
+    path, off, rows, scale, quant, dim = args
+    raw = np.fromfile(path, dtype=np.uint8, count=rows * dim, offset=off)
+    return fp8_rows_to_iq4_nl(raw, scale) if quant == "iq4_nl" else fp8_rows_to_q8_0(raw, scale)
 
 
 def read_safetensors_header(path):
@@ -775,14 +684,20 @@ def bounded_imap(pool, fn, jobs, depth: int):
 
 class PleFp8:
     """The PLE n-gram table of a checkpoint that stores it as FP8 shards (`...ngram_embedding.shard_K.weight`) with one
-    BF16 `...ngram_embedding.weight_scale`, as Q8_0 rows: values are code x scale, re-blocked per 32 values.  A release
-    that consolidates its weight files spreads the shards over several of them; they are gathered by their index."""
+    BF16 or F32 `...ngram_embedding.weight_scale`, as rows of `quant` (Q8_0 by default, IQ4_NL as the engine's own PLE rows
+    are): values are code x scale, re-blocked per 32 values.  A release that consolidates its weight files spreads the
+    shards over several of them; they are gathered by their index."""
 
-    def __init__(self, paths, chunk_rows: int = 65536):
+    def __init__(self, paths, chunk_rows: int = 65536, quant: str = "q8_0", *, dim: int):
+        if quant not in PLE_ROW_BLOCK_BYTES:
+            raise ConvertError(f"{quant}: the PLE is iq4_nl or q8_0")
+        if dim % 32:
+            raise ConvertError(f"PLE rows of {dim} values are not whole blocks of 32")
+        self.dim = dim
         if isinstance(paths, (str, pathlib.Path)):
             paths = [paths]
-        self.paths, self.chunk_rows = [pathlib.Path(p) for p in paths], chunk_rows
-        stem, scale, found = None, None, {}
+        self.paths, self.chunk_rows, self.quant = [pathlib.Path(p) for p in paths], chunk_rows, quant
+        stem, scale, scale_dtype, found = None, None, None, {}
         for path in self.paths:
             head, base = read_safetensors_header(path)
             scales = [k for k in head if k.endswith("ngram_embedding.weight_scale")]
@@ -790,12 +705,16 @@ class PleFp8:
                 if scale is not None:
                     raise ConvertError(f"{path}: a second ngram_embedding.weight_scale")
                 sc = head[k]
-                if sc["dtype"] != "BF16" or sc["shape"] != [1]:
-                    raise ConvertError(f"{path}: the PLE scale is not one BF16 value")
+                if sc["dtype"] not in ("BF16", "F32") or sc["shape"] not in ([1], []):   # [] is a 0-d scalar
+                    raise ConvertError(f"{path}: the PLE scale is not one BF16 or F32 value")
+                scale_dtype = sc["dtype"]
                 with open(path, "rb") as f:
                     f.seek(base + sc["data_offsets"][0])
-                    u = np.frombuffer(f.read(2), dtype="<u2").astype(np.uint32) << 16
-                scale = float(u.view(np.float32)[0])
+                    if sc["dtype"] == "F32":   # Model Optimizer's exports
+                        scale = float(np.frombuffer(f.read(4), dtype="<f4")[0])
+                    else:
+                        u = np.frombuffer(f.read(2), dtype="<u2").astype(np.uint32) << 16
+                        scale = float(u.view(np.float32)[0])
                 stem = k[:-len("weight_scale")]
             if stem is None:      # a file with shards but the scale in another file: its own prefix
                 heads = [k for k in head if "ngram_embedding.shard_" in k]
@@ -806,8 +725,8 @@ class PleFp8:
                 i = int(k[len(stem) + len("shard_"):-len(".weight")])
                 if i in found:
                     raise ConvertError(f"{path}: PLE shard {i} is in two files")
-                if t["dtype"] != "F8_E4M3" or len(t["shape"]) != 2 or t["shape"][1] != PLE_DIM:
-                    raise ConvertError(f"{path}: shard {i} is not FP8 rows of {PLE_DIM}")
+                if t["dtype"] != "F8_E4M3" or len(t["shape"]) != 2 or t["shape"][1] != dim:
+                    raise ConvertError(f"{path}: shard {i} is not FP8 rows of {dim}")
                 found[i] = (path, base + t["data_offsets"][0], t["shape"][0])
         if scale is None:
             raise ConvertError("no ngram_embedding.weight_scale in " + ", ".join(str(p) for p in self.paths))
@@ -817,78 +736,29 @@ class PleFp8:
         if missing:
             raise ConvertError(f"the PLE table lacks shards {missing[:8]} of {max(found) + 1}")
         self.scale = scale
+        self.scale_dtype = scale_dtype
         self.shards = [found[i] for i in range(max(found) + 1)]
         self.rows = sum(r for _, _, r in self.shards)
-        self.row_bytes = PLE_DIM // 32 * 34
+        self.row_bytes = dim // 32 * PLE_ROW_BLOCK_BYTES[quant]
+        self.type_name, self.type_id = PLE_TYPES[quant]
         self.nbytes = self.rows * self.row_bytes
-        self.conversion = {"src_type": "F8_E4M3", "dst_type": "Q8_0",
-                           "method": "fp8 code x per-tensor BF16 scale, Q8_0 blocks of 32 (ggml reference rounding)",
+        self.conversion = {"src_type": "F8_E4M3", "dst_type": self.type_name, "scale_dtype": self.scale_dtype,
+                           "method": f"fp8 code x per-tensor {self.scale_dtype} scale, {self.type_name} "
+                                     f"{PLE_FP8_METHOD[quant]}",
                            "scale": self.scale}
 
     def jobs(self):
         for path, off, rows in self.shards:
             for r in range(0, rows, self.chunk_rows):
                 n = min(self.chunk_rows, rows - r)
-                yield (str(path), off + r * PLE_DIM, n, self.scale)
+                yield (str(path), off + r * self.dim, n, self.scale, self.quant, self.dim)
 
     def chunks(self, pool, depth: int = 16):
-        """The Q8_0 rows in order, made on `pool` with at most `depth` chunks in flight."""
+        """The rows in order, made on `pool` with at most `depth` chunks in flight."""
         yield from bounded_imap(pool, _ple_job, self.jobs(), depth)
 
 
 # ------------------------------------------------------------------ Q6_K requantization of the dense projections
-Q6K_BLOCK, Q6K_BYTES = 256, 210
-
-
-def q6_k(x: np.ndarray) -> bytes:
-    """Q6_K blocks of 256 over a float32 array (length a multiple of 256): per 16-value group the least-squares
-    scale from the signed-max starting grid, 8-bit group scales against one fp16 super-scale, values re-rounded
-    against the scales as stored. The layout is ggml block_q6_K.
-
-    Every per-group term is built by 16 explicit elementwise steps instead of a reduction over the last axis: a bulk
-    reduction can return wrong sums for these shapes, which shows up as whole 16-value groups turning to zero. The
-    elementwise form is exact and costs nothing at this width."""
-    nb = x.size // Q6K_BLOCK
-    x = np.ascontiguousarray(x, dtype=np.float32).reshape(nb, 16, 16)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        # the signed value of the largest magnitude in each group (the first of equals, as argmax takes)
-        mx = x[:, :, 0].copy()
-        for k in range(1, 16):
-            v = x[:, :, k]
-            mx = np.where(np.abs(v) > np.abs(mx), v, mx)
-        start = np.where(mx != 0, -32.0 / np.where(mx == 0, 1, mx), 0.0)
-        l = np.clip(np.rint(x * start[..., None]), -32, 31)
-        x64 = x.astype(np.float64)
-        l64 = l.astype(np.float64)
-        den = np.zeros((nb, 16))
-        num = np.zeros((nb, 16))
-        for k in range(16):
-            c, v = l64[:, :, k], x64[:, :, k]
-            den += c * c
-            num += v * c
-        scale = np.where(den > 0, num / np.where(den == 0, 1, den), 0.0)
-        smax = scale[:, 0].copy()
-        for g in range(1, 16):
-            smax = np.where(np.abs(scale[:, g]) > np.abs(smax), scale[:, g], smax)
-        d = smax / 127.0
-        d16 = d.astype(np.float16)
-        sc = np.clip(np.rint(scale / np.where(d == 0, 1, d)[..., None]), -128, 127)
-        eff = d16.astype(np.float32)[..., None] * sc
-        q = np.where(eff[..., None] != 0, np.rint(x / np.where(eff == 0, 1, eff)[..., None]), 0)
-    q = np.clip(q, -32, 31).astype(np.int32) + 32
-    q = q.reshape(nb, 2, 4, 32)
-    ql = np.empty((nb, 2, 64), np.uint8)
-    ql[..., :32] = (q[:, :, 0] & 15) | ((q[:, :, 2] & 15) << 4)
-    ql[..., 32:] = (q[:, :, 1] & 15) | ((q[:, :, 3] & 15) << 4)
-    qh = (q[:, :, 0] >> 4) | ((q[:, :, 1] >> 4) << 2) | ((q[:, :, 2] >> 4) << 4) | ((q[:, :, 3] >> 4) << 6)
-    out = np.empty((nb, Q6K_BYTES), np.uint8)
-    out[:, 0:128] = ql.reshape(nb, 128)
-    out[:, 128:192] = qh.astype(np.uint8).reshape(nb, 64)
-    out[:, 192:208] = sc.astype(np.int8).view(np.uint8).reshape(nb, 16)
-    out[:, 208:210] = d16.view(np.uint8).reshape(nb, 2)
-    return out.tobytes()
-
-
 # Q8_0 dense tensors of a pack that move to Q6_K: GGUF name pattern -> checkpoint name under `layers.N.`.
 Q6K_TARGETS = [
     (re.compile(r"blk\.(\d+)\.attn_qkv\.weight"), "linear_attn.in_proj_qkv"),
@@ -910,16 +780,16 @@ GDN_QK_ROWS = 4096
 Q6K_LAYOUT = {"attn_qkv": "rows", "attn_gate": "rows", "ssm_out": "cols"}
 
 
-def gdn_block_source() -> np.ndarray:
-    j = np.arange(GDN_V_HEADS)
-    return (j % GDN_K_HEADS) * (GDN_V_HEADS // GDN_K_HEADS) + j // GDN_K_HEADS
+def gdn_block_source(v_heads: int = GDN_V_HEADS, k_heads: int = GDN_K_HEADS) -> np.ndarray:
+    j = np.arange(v_heads)
+    return (j % k_heads) * (v_heads // k_heads) + j // k_heads
 
 
-def gdn_index(n: int, first: int) -> np.ndarray:
+def gdn_index(n: int, first: int, v_heads: int = GDN_V_HEADS, k_heads: int = GDN_K_HEADS, head: int = GDN_HEAD) -> np.ndarray:
     """Checkpoint index of each of the GGUF's n positions: identity below `first`, head-block reordered above."""
     idx = np.arange(n)
-    blocks = (n - first) // GDN_HEAD
-    idx[first:] = first + (gdn_block_source()[:blocks, None] * GDN_HEAD + np.arange(GDN_HEAD)).reshape(-1)
+    blocks = (n - first) // head
+    idx[first:] = first + (gdn_block_source(v_heads, k_heads)[:blocks, None] * head + np.arange(head)).reshape(-1)
     return idx
 
 

@@ -3,6 +3,7 @@
 // its numbers.  The bytes are what the 27B pack (NVFP4 layers, FP8 head, block drafter) and dense::split_spec give for each
 // setting; the free memory is what the cards report at start.
 #include "basalt/model/multi_gpu.hpp"
+#include "basalt/models/qwen35/session_room.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -73,10 +74,14 @@ void expect_error(const char* what, const GpuCards& c, const SplitSpec& s, const
 }  // namespace
 
 int main() {
+    using basalt::models::qwen35::session_refusal;
+    const auto why = session_refusal(1, 128, 1140ull << 20, 128ull << 20, 1152ull << 20);
+    check(why.find("628 MiB short") != std::string::npos && why.find("max-running") == std::string::npos,
+          "the reserve and margin count even when the session alone fits");
+    check(session_refusal(1, 128, 1140ull << 20, 128ull << 20, 1780ull << 20).empty(), "exact fit");
     constexpr uint64_t fp16_8k = 33555456, fp16_262k = 1073742848, int8_128k = 276825088, int8_262k = 553649152;
-    // RTX 5090 + RTX 5060 Ti at 8K: the share of free memory (0.67 / 0.33) gives the second card a third of the bytes, where
-    // the old pick put one layer there
-    expect("32+16, 8K fp16", cards(k5090, k16GB), spec(fp16_8k, 1, kMainFixed8K, k5090, k16GB), 40, 46);
+    // A big card + a small one at 8K: the share of free memory (0.67 / 0.33) gives the second card a third of the bytes
+    expect("32+16, 8K fp16", cards(k5090, k16GB), spec(fp16_8k, 1, kMainFixed8K, k5090, k16GB), 41, 41);
     // gpu-share moves it: 3,1 gives the second card a quarter, 3,2 two fifths
     expect("32+16, 8K fp16, gpu-share 3,1", cards(k5090, k16GB, {0.75, 0.25}), spec(fp16_8k, 1, kMainFixed8K, k5090, k16GB), 47, 51);
     expect("32+16, 8K fp16, gpu-share 3,2", cards(k5090, k16GB, {0.6, 0.4}), spec(fp16_8k, 1, kMainFixed8K, k5090, k16GB), 34, 40);
@@ -86,8 +91,8 @@ int main() {
     // two RTX 5090s: half the bytes each
     expect("32+32, 262K fp16, two slots", cards(k5090, k5090), spec(fp16_262k, 2, kMainFixed, k5090, k5090), 26, 34);
     // two 16 GB cards: the weights alone do not fit one; the main card's head and drafter count in its half
-    expect("16+16, 8K fp16", cards(k16GB, k16GB), spec(fp16_8k, 1, kMainFixed8K, k16GB, k16GB), 22, 28);
-    expect("two RTX 5070 Ti, 128K int8, spec 16 (#376)", cards(k16GB, k16GB), spec(int8_128k, 1, kMainFixed, k16GB, k16GB), 20, 30);
+    expect("16+16, 8K fp16", cards(k16GB, k16GB), spec(fp16_8k, 1, kMainFixed8K, k16GB, k16GB), 25, 25);
+    expect("two RTX 5070 Ti, 128K int8, spec 16 (#376)", cards(k16GB, k16GB), spec(int8_128k, 1, kMainFixed, k16GB, k16GB), 26, 26);
     expect_error("16+16, 262K fp16 (does not fit)", cards(k16GB, k16GB), spec(fp16_262k, 1, kMainFixed, k16GB, k16GB),
                  "gpu-mode split: GPU ");
     // the diagnostic cut, taken as given

@@ -1,0 +1,262 @@
+// tests/models/museglimmer/batch_draft_test.cpp - the drafter in batch rounds on a pack: four slots decode a window
+// together (the drafter's context of every segment committed in one pass) and four others the same windows alone; then
+// the first four draft in one shared pass (draft_batch) and their twins in two passes of two. The batch's next tokens,
+// and every slot's draft ids and confidences, must be its twin's bit for bit: the rings the batch wrote are the ones each
+// slot's own commit writes, and a block's path does not depend on the blocks beside it in its pass. A twin's block drafted
+// alone (draft_begin) offers the solo window's tree: its nodes marked by the chance 2, the first the path's first draft.
+// Last come rounds as a server runs them, short and long asks side by side: each slot writes what its twin writes alone and
+// without drafts, and the slot that stays when the others end drafts and writes as its twin does, on the rings the rounds left.
+// Needs a Muse Glimmer pack with its drafter (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either. Pass --split
+// after the pack to run it on two cards: there a lone block offers its path, not a tree.
+#include "models/museglimmer/adapter.hpp"
+
+#include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/sampler.hpp"
+#include "basalt/program/options.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace basalt;
+
+namespace {
+
+int g_failures = 0;
+void check(bool ok, const std::string& what) {
+    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    if (!ok) ++g_failures;
+}
+
+void need(const model::Result& e, const char* what) {
+    if (!e.ok()) {
+        std::fprintf(stderr, "%s: %s\n", what, e.message.c_str());
+        std::exit(1);
+    }
+}
+
+constexpr int kSlots = 4, kDrafts = 15, kWindow = 3;
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
+    const std::string pack = argc > 1 ? argv[1] : env ? env : "";
+    int devices = 0;
+    if (pack.empty() || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
+        std::printf("skip: no Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) or no GPU\n");
+        return 77;
+    }
+    const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
+    {
+        program::CommonOptions o;
+        o.model = pack;
+        if (a->planned_spec(o) == 0) {
+            std::printf("skip: %s carries no drafter\n", pack.c_str());
+            return 77;
+        }
+    }
+    const bool split = argc > 2 && std::string(argv[2]) == "--split";
+    if (split && devices < 2) return 77;
+    model::LoadRequest req;
+    req.paths = {pack};
+    req.max_context = 1024;
+    req.sessions = 2 * kSlots;
+    req.draft = true;
+    req.spec = 16;
+    if (split) {
+        req.gpus.mode = program::GpuMode::Split;
+        req.gpus.given = {0.5, 0.5};
+        for (int i = 0; i < 2; ++i) {
+            model::GpuCards::Card c;
+            c.device = c.index = i;
+            c.label = "GPU " + std::to_string(i);
+            size_t free = 0, total = 0;
+            if (cudaSetDevice(i) != cudaSuccess || cudaMemGetInfo(&free, &total) != cudaSuccess) return 1;
+            c.free = free;
+            req.gpus.cards.push_back(c);
+        }
+        if (cudaSetDevice(0) != cudaSuccess) return 1;
+    }
+    model::Started started;
+    need(a->start(req, started), "start");
+    check((int) started.sessions.size() == 2 * kSlots, "eight slots start");
+    // slot i and its twin kSlots + i hold the same prompt; the prompts differ in length and in tokens
+    const std::vector<std::vector<int32_t>> prompts = {
+        {954, 7963, 323, 11698, 373}, {954, 7963, 323, 6996, 373, 310}, {26, 589, 3168, 373}, {702, 1574, 954, 6996, 323, 290, 6996}};
+    std::vector<model::ModelSession*> s;
+    for (auto& p : started.sessions) s.push_back(p.get());
+    int32_t next[2 * kSlots] = {};
+    int64_t pos[2 * kSlots] = {};
+    for (int i = 0; i < 2 * kSlots; ++i) {
+        const std::vector<int32_t>& p = prompts[(size_t) (i % kSlots)];
+        need(s[(size_t) i]->prepare(), "prepare");
+        check(!s[(size_t) i]->draft_on_admission(), "the batch defers drafting to the shared rounds");
+        need(s[(size_t) i]->kv_back(256), "kv_back");
+        model::DecodeRequest r;
+        r.tokens = p.data(), r.n_tokens = (int) p.size(), r.pos = 0, r.next_token = &next[i];
+        need(s[(size_t) i]->decode_window(r), "prompt");
+        pos[i] = (int64_t) p.size();
+    }
+    // a window of three rows each: the pick and two fixed tokens; the first four together, their twins alone
+    int32_t win[2 * kSlots][kWindow];
+    model::DecodeRequest w[2 * kSlots];
+    for (int i = 0; i < 2 * kSlots; ++i) {
+        win[i][0] = next[i], win[i][1] = 323, win[i][2] = 290;
+        w[i].tokens = win[i], w[i].n_tokens = kWindow, w[i].pos = pos[i], w[i].next_token = &next[i];
+    }
+    need(s[0]->decode_batch(s.data(), w, kSlots), "decode_batch");
+    for (int i = kSlots; i < 2 * kSlots; ++i) need(s[(size_t) i]->decode_window(w[i]), "decode_window");
+    bool same_next = true;
+    for (int i = 0; i < kSlots; ++i) same_next = same_next && next[i] == next[kSlots + i];
+    check(same_next, "the batch window's picks are the lone windows'");
+    for (int i = 0; i < 2 * kSlots; ++i) pos[i] += kWindow;
+    // the first four draft in one pass, their twins in two passes of two
+    int n_want[2 * kSlots];
+    for (int i = 0; i < 2 * kSlots; ++i) n_want[i] = kDrafts;
+    int32_t ids[2 * kSlots][16] = {};
+    float conf[2 * kSlots][16] = {};
+    int n[2 * kSlots] = {};
+    need(s[0]->draft_batch(s.data(), next, pos, n_want, kSlots), "draft_batch");
+    for (int i = 0; i < kSlots; ++i) need(s[(size_t) i]->draft_end(ids[i], conf[i], kDrafts, n[i], {}), "draft_end");
+    for (int i = kSlots; i < 2 * kSlots; i += 2) {
+        need(s[(size_t) i]->draft_batch(s.data() + i, next + i, pos + i, n_want + i, 2), "draft_batch");
+        for (int k = i; k < i + 2; ++k) need(s[(size_t) k]->draft_end(ids[k], conf[k], kDrafts, n[k], {}), "draft_end");
+    }
+    for (int i = 0; i < kSlots; ++i) {
+        const int t = kSlots + i;
+        std::printf("  slot %d: %d drafts, first %d %.4f (twin: %d drafts, first %d %.4f)\n", i, n[i], ids[i][0], conf[i][0], n[t],
+                    ids[t][0], conf[t][0]);
+        check(n[i] == kDrafts && n[t] == kDrafts && std::memcmp(ids[i], ids[t], sizeof ids[i]) == 0 &&
+                  std::memcmp(conf[i], conf[t], sizeof conf[i]) == 0,
+              "slot " + std::to_string(i) + "'s drafts in the pass of four are its twin's in a pass of two, bit for bit");
+    }
+    // Eight blocks against the same ones in two calls of four. A call's longest ask sets its blocks' rows, so both fours have the
+    // same one: two passes with unequal prefixes, one full head window and one row over its capacity, then short blocks in one pass.
+    for (const std::vector<int>& want : {std::vector<int>{1, 9, 7, 15, 3, 9, 5, 15}, {1, 9, 7, 15, 3, 10, 5, 15}, {4, 2, 3, 1, 1, 4, 2, 3}}) {
+        int32_t ref[2 * kSlots][16] = {};
+        float ref_conf[2 * kSlots][16] = {};
+        int len[2 * kSlots] = {};
+        for (int i = 0; i < 2 * kSlots; i += kSlots) {
+            need(s[i]->draft_batch(s.data() + i, next + i, pos + i, want.data() + i, kSlots), "four blocks");
+            for (int j = i; j < i + kSlots; ++j) need(s[j]->draft_end(ref[j], ref_conf[j], kDrafts, len[j], {}), "four blocks' drafts");
+        }
+        need(s[0]->draft_batch(s.data(), next, pos, want.data(), 2 * kSlots), "eight blocks");
+        for (int i = 0; i < 2 * kSlots; ++i) {
+            int32_t got[16] = {};
+            float prob[16] = {};
+            int k = 0;
+            need(s[i]->draft_end(got, prob, kDrafts, k, {}), "eight blocks' drafts");
+            check(k == want[(size_t) i] && len[i] == k && std::memcmp(got, ref[i], sizeof got) == 0 && std::memcmp(prob, ref_conf[i], sizeof prob) == 0,
+                  "slot " + std::to_string(i) + "'s " + std::to_string(k) + " drafts beside seven blocks are those beside three, bit for bit");
+        }
+    }
+    // each twin alone: the solo window's tree, or over a split the path of a whole block
+    for (int i = kSlots; i < 2 * kSlots; ++i) {
+        int32_t tids[16] = {};
+        float tconf[16] = {};
+        int tn = 0;
+        need(s[(size_t) i]->draft_begin(next[i], pos[i], kDrafts), "draft_begin");
+        need(s[(size_t) i]->draft_end(tids, tconf, kDrafts, tn, {}), "draft_end");
+        bool marked = tn == kDrafts;
+        for (int k = 0; k < tn; ++k) marked = marked && (tconf[k] == 2.0f) == !split;
+        check(marked && tids[0] == ids[i][0], "slot " + std::to_string(i) + " alone offers " + std::to_string(kDrafts) +
+                                              (split ? " drafts" : " marked nodes of a tree") + " led by its path's first draft");
+    }
+    // Fill all 64 rows, then vary the offsets and mix in a sampled request. Even with one greedy draw over
+    // the whole head each slot must retain its own last row for a logprob query and a later redraw.
+    kernels::SamplerParams sampled;
+    sampled.temperature = 0.6f;
+    sampled.seed = 37;
+    for (int pass = 0; pass < 3; ++pass) {
+        int32_t rows[2 * kSlots][16] = {};
+        for (int i = 0; i < 2 * kSlots; ++i) {
+            w[i] = {};
+            ids[i][15] = 323;
+            w[i].tokens = ids[i];
+            w[i].n_tokens = pass == 0 ? 16 : 1 + i % kSlots;
+            w[i].pos = pos[i];
+            w[i].row_tokens = rows[i];
+            if (pass == 2 && i % kSlots == 1) w[i].sampling = &sampled;
+            pos[i] += w[i].n_tokens;
+        }
+        need(s[0]->decode_batch(s.data(), w, kSlots), "draw batch");
+        for (int i = 0; i < kSlots; ++i) {
+            const int j = kSlots + i;
+            need(s[(size_t) j]->decode_window(w[j]), "draw alone");
+            const int last = w[i].n_tokens - 1;
+            check(std::memcmp(rows[i], rows[j], (size_t) w[i].n_tokens * sizeof(int32_t)) == 0,
+                  "slot " + std::to_string(i) + " has the same picks in the batch and alone");
+            float lp[2][kernels::kLogprobStride] = {};
+            for (int k = 0; k < 2; ++k) {
+                const int t = k == 0 ? i : j;
+                need(s[(size_t) t]->row_logprobs(last, 1, rows[t] + last, 0, lp[k]), "last logprob");
+            }
+            check(lp[0][0] == lp[1][0], "slot keeps the last pick's logprob");
+            int32_t redraw = -1;
+            need(s[(size_t) i]->resample_row(last, nullptr, nullptr, redraw), "redraw");
+            check(redraw == rows[i][last], "slot redraws the same last pick");
+            next[i] = rows[i][last], next[j] = rows[j][last];
+        }
+    }
+    // Rounds: every slot verifies as many drafts as it asked for and keeps the ones its picks confirm. The longest ask sets the
+    // rows of all blocks, so that length changes from round to round. A twin writes the same number of tokens, one a window.
+    std::vector<int32_t> said[2 * kSlots];
+    for (const std::vector<int>& want : {std::vector<int>{1, 15, 3, 9}, {2, 4, 1, 3}, {15, 1, 1, 1}, {5, 6, 5, 2}, {1, 1, 1, 1}, {12, 3, 15, 7}}) {
+        need(s[0]->draft_batch(s.data(), next, pos, want.data(), kSlots), "a round's drafts");
+        int32_t seg[kSlots][16] = {}, picks[kSlots][16] = {};
+        for (int i = 0; i < kSlots; ++i) {
+            float chance[16] = {};
+            int k = 0;
+            seg[i][0] = next[i];
+            need(s[(size_t) i]->draft_end(seg[i] + 1, chance, kDrafts, k, {}), "a slot's drafts");
+            check(k == want[(size_t) i], "slot " + std::to_string(i) + " has the " + std::to_string(k) + " drafts it asked for");
+            w[i] = {};
+            w[i].tokens = seg[i], w[i].n_tokens = k + 1, w[i].pos = pos[i], w[i].row_tokens = picks[i];
+        }
+        need(s[0]->decode_batch(s.data(), w, kSlots), "a round's windows");
+        for (int i = 0; i < kSlots; ++i) {
+            int kept = 1;
+            while (kept < w[i].n_tokens && picks[i][kept - 1] == seg[i][kept]) ++kept;
+            said[i].insert(said[i].end(), picks[i], picks[i] + kept);
+            next[i] = picks[i][kept - 1], pos[i] += kept;
+        }
+    }
+    const auto step = [&](int t) {   // one token alone, without a draft
+        int32_t pick = -1;
+        w[t] = {};
+        w[t].tokens = &next[t], w[t].n_tokens = 1, w[t].pos = pos[t], w[t].row_tokens = &pick;
+        need(s[(size_t) t]->decode_window(w[t]), "a token alone");
+        said[t].push_back(pick);
+        next[t] = pick, ++pos[t];
+    };
+    for (int i = 0; i < kSlots; ++i) {
+        const int t = kSlots + i;
+        while (said[t].size() < said[i].size()) step(t);
+        check(said[t] == said[i], "slot " + std::to_string(i) + " wrote " + std::to_string(said[i].size()) +
+                                      " tokens in six rounds, the ones its twin writes alone");
+    }
+    // the other slots have ended: the first one drafts for a window of its own again
+    for (int r = 0; r < 4; ++r) {
+        int32_t alone[2][16] = {};
+        float chance[2][16] = {};
+        int len[2] = {};
+        for (int k = 0; k < 2; ++k) {
+            const int t = k * kSlots;
+            need(s[(size_t) t]->draft_begin(next[t], pos[t], kDrafts), "draft_begin after the rounds");
+            need(s[(size_t) t]->draft_end(alone[k], chance[k], kDrafts, len[k], {}), "draft_end after the rounds");
+        }
+        check(len[0] == kDrafts && len[1] == kDrafts && std::memcmp(alone[0], alone[1], sizeof alone[0]) == 0 &&
+                  std::memcmp(chance[0], chance[1], sizeof chance[0]) == 0,
+              "alone again at token " + std::to_string(pos[0]) + " the first slot's drafts are its twin's, bit for bit");
+        step(0), step(kSlots);
+        check(next[0] == next[kSlots], "and so is its next token");
+    }
+    std::printf("%s\n", g_failures ? "FAILED" : "all ok");
+    return g_failures ? 1 : 0;
+}

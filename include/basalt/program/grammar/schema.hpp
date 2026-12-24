@@ -4,13 +4,14 @@
 // enum, const, properties/required/additionalProperties, items/prefixItems, minItems/maxItems, minLength/maxLength,
 // integer minimum/maximum, pattern, format, anyOf/oneOf/allOf, local ). What llama.cpp ignores is ignored here
 // too: uniqueItems, number bounds, a pattern that is not anchored or has no grammar form (any string is accepted);
-// what it refuses (a  outside the document) is refused.
+// what it refuses (a  outside the document) is refused. Unlike there, a number's exponent may start with 0, as in JSON.
 //
 // tool_call_gbnf writes the tool-call text the server parses:
 //   <tool_call>\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n</function>\n</tool_call>
 // where VALUE follows the declared type: raw text for strings (anything but a closing </parameter>), JSON otherwise.
 // The required parameters come in any order, each once (up to max_permute of them), then the optional ones in any order,
-// repeatable: the construction of llama.cpp's Qwen3-Coder parser.
+// repeatable: the construction of llama.cpp's Qwen3-Coder parser. A tool that declares no properties, or whose
+// additionalProperties is true or a schema, also takes the parameters it does not declare, after the declared ones.
 #pragma once
 
 #include "basalt/program/grammar/tool_form.hpp"
@@ -23,11 +24,13 @@
 namespace basalt::program::grammar {
 
 /// GBNF with a `root` rule for the schema (JSON text). Empty with `err` set on bad JSON or an unresolvable $ref.
-std::string json_schema_to_gbnf(const std::string& schema_json, std::string& err);
+/// `header`: text the value follows (ReplyForm::answer_header), "" for none.
+std::string json_schema_to_gbnf(const std::string& schema_json, std::string& err, const std::string& header = "");
 
 struct ToolGrammarOptions {
     size_t max_permute = 6;          ///< required parameters are permuted up to this many; more keep the declared order
     bool multiple_calls = true;      ///< more than one call
+    bool include_head = false;       ///< require call_head NAME call_join_end before the first call (eager forced choice)
     std::string answer_schema;       ///< a JSON schema: the root also takes one JSON value of it instead of calls
 };
 
@@ -42,13 +45,14 @@ struct RequestGrammar {
     std::vector<std::string> call_names;      ///< the tools the reply may call, when the request lists them
     bool must_call = false;                   ///< tool_choice "required": a block that opens must be a call
     bool calls = true;                        ///< {"kind":"text"} without "calls": false: every block of the reply is text
-    bool think = true;                        ///< "think": false, the request's thinking is off (a reply of blocks)
+    bool think = true;                        ///< "think": false, the request's thinking is off
 };
 
 /// Builds the grammar from the request's "grammar" JSON object:
-///   {"kind":"tools","tools":[<OpenAI tool objects>],"tool_choice":<as received>}   lazy, trigger "<tool_call>"
+///   {"kind":"tools","tools":[<OpenAI tool objects>],"tool_choice":<as received>,"parallel":false}   lazy, trigger "<tool_call>"
 ///   {"kind":"json_schema","schema":{...}}                                          from the first answer token
 ///   {"kind":"json_object"}                                                         any JSON object
+///   {"kind":"gbnf","bnf":"<grammar text>"}                                         as written, from the first answer token
 ///   {"kind":"text","calls":bool}   no grammar; "calls": false makes every block of a reply of blocks a text block
 /// Any of them may say "think": false (the request's thinking is off).
 /// A json_schema or json_object request may carry "tools" too: from the first answer token, either tool calls or the

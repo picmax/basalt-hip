@@ -12,6 +12,10 @@
 
 namespace basalt::kernels {
 
+namespace cpu {
+struct NativeFmt;
+}
+
 /// ggml type ids handled here.
 bool iq_supported(int ggml_type) noexcept;
 /// The token-embedding types iq_embed_rows and iq_dequant_f32 read: the i-quants above and BF16 (30).
@@ -20,11 +24,13 @@ bool embed_type_supported(int ggml_type) noexcept;
 size_t iq_row_bytes(int ggml_type, int64_t n) noexcept;
 
 /// q8_1 blocks for `n_rows` rows of `n_cols` floats (n_cols a multiple of 32): y is n_rows * n_cols/32 blocks.
-void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream);
+/// `lead_fm`: with the instructions native_quantize_q8_1 compiles to (it is built with fast math, this is not), so the blocks are
+/// the bits that quantizer writes: a second card that computes a pair for the main card's activations uses it.
+void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream, bool lead_fm = false);
 /// quantize_q8_1_rows that also copies `n_words` 32-bit words from `src` to `dst` in the same launch.  Every pointer
 /// may be mapped host memory: the card's SMs read it, so a copy queued on the card's copy engines does not delay it.
 void quantize_q8_1_rows_copy(const float* x, int64_t n_rows, int64_t n_cols, void* y, const void* src, void* dst,
-                             int n_words, void* stream);
+                             int n_words, void* stream, bool lead_fm = false);
 
 /// y[c][r] = W[r] . x[c] for `ncols` columns of q8_1 activations (x stride n_in/32 blocks per column).
 void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
@@ -52,7 +58,8 @@ struct NativeExpertLayout {
     int gu_type = -1, d_type = -1;
     int up_type = -1;                   // the up rows' type (gu_type when they agree)
     int64_t n_embd = 0, n_ff = 0;
-    size_t gu_row = 0, d_row = 0;       // bytes per gate row and per down row
+    size_t gu_row = 0, d_row = 0;       // bytes per gate row and per down row (an MXFP8 down row whose n_ff is not whole
+                                        // 128-value blocks is padded with zero columns to them; GELU gate only)
     size_t up_row = 0;                  // bytes per up row
     size_t up_off = 0, down_off = 0;    // byte offsets inside the blob
     size_t bytes = 0;                   // the whole blob (NVFP4: with its 16-byte FP32 scale tail)
@@ -60,7 +67,20 @@ struct NativeExpertLayout {
     /// > 0: the softcapped SwiGLU instead, h = gate_softcap tanh(g / gate_softcap) sigmoid(g) up_softcap tanh(u / up_softcap)
     /// (the sigmoid sees the raw gate; the caps bound its linear factor and up). Both set together.
     float gate_softcap = 0.0f, up_softcap = 0.0f;
+    /// The gated activation is GELU in its tanh form, h = gelu_tanh(g) up, instead of SiLU (not with the limit or the caps).
+    bool gelu = false;
+    /// > 0: no gate rows (native_expert_gateless): the blob is [up rows | down rows] and h = relu(c tanh(u / c))^2 with
+    /// c = relu2_cap (not with the other activations).
+    float relu2_cap = 0.0f;
+    /// With relu2_cap and MXFP4 down rows: the down matrix is in the column-major layout of
+    /// cpu::mxfp4_permute_down_colmajor (the same bytes at down_off), and native_expert_grouped reads only the columns
+    /// some entry's squared-ReLU value needs (n_embd a multiple of 64; not with the v1 or old kernels).
+    bool colmajor_down = false;
+    bool down_sectors = false;          ///< resident MXFP4 down, 64 rows per tile, mutually exclusive with colmajor_down
 };
+/// `L` (from native_expert_layout) as a gateless expert: n_ff up rows at the blob's start, then the down rows; h =
+/// relu(cap tanh(u / cap))^2.
+void native_expert_gateless(NativeExpertLayout& L, float cap);
 /// `swiglu_limit` rides in the layout, so every caller of `native_expert_grouped` (the VRAM cache,
 /// the peer card, the remote tier) applies it without a signature change.
 /// `up_type`: the up rows' type (-1: gu_type).
@@ -71,12 +91,24 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
 /// whose up type differs (`up_type`, -1: the same) is covered only for the mixes the kernels are built for.
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type = -1) noexcept;
 
+/// A blob's stride on the card: `blob` bytes rounded up to whole blocks of its `type` (Q8_0, NVFP4, MXFP8) and 16 bytes,
+/// so a kernel reads each expert's blocks in place.
+uint64_t native_expert_stride(int type, uint64_t blob);
+
 /// Bytes of scratch `native_expert_grouped` needs for `cap_entries` entries.
 size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff);
+/// The same for a layer's layout (the EXL3 types need more than the q8_1 formats).
+size_t native_expert_scratch_bytes(const NativeExpertLayout& L, int64_t cap_entries);
+/// Bytes of one token's activation as `native_expert_grouped` reads it for this layer: q8_1 blocks, or the token's
+/// floats for the EXL3 types (`f.gu_act == cpu::kNativeActF32`), which transform them per expert.
+size_t native_expert_act_bytes(const cpu::NativeFmt& f);
+/// `rows` tokens' activations (n_embd floats each) in that form: quantize_q8_1_rows, or a copy of the floats.
+void native_expert_act_rows(const cpu::NativeFmt& f, const float* x, int64_t rows, void* y, void* stream);
 
 /// Grouped experts in the native format: group g's blob at device address grp_ptr[g]; its entries
 /// [grp_start[g], grp_start[g+1]) read token ent_tok[e]'s q8_1 activation (n_embd/32 blocks per token in x_q8_1)
-/// and write row ent_dst[e] of `out` (n_embd floats).  Counts are read on the device.
+/// and write row ent_dst[e] of `out` (n_embd floats).  Counts are read on the device.  For the EXL3 types
+/// (exl3_kernels.hpp) x_q8_1 is the tokens' float rows instead (native_expert_act_rows writes either).
 /// `grid_groups` (1 .. cap_groups; 0 = cap_groups) groups run side by side, a block row each striding over the rest:
 /// a call that usually has few groups or none (the verify window's PCIe share) launches less for the ones it does
 /// not have.  The results do not depend on it.
@@ -110,6 +142,17 @@ void native_grouped_set_mma_hint(bool on);
 /// DEC_GU2: 1 the grid formats' gate/up rows on native_gu2_kernel, 2 also the SwiGLU pass inside the down
 /// kernel (bitwise the same; not with v1).  Set before graph capture.
 void native_grouped_set_gu2(int mode);
+/// The FP32 rows a native_expert_grouped or dec_moe_glue call of `cap_entries` gave its down product (row e entry e's,
+/// n_ff wide), made again from the gate and up rows it left in `scratch`: after it, before the scratch's next use. The plain
+/// SwiGLU only; null for a layout of another activation or of the EXL3 family.
+const float* native_expert_hidden(const NativeExpertLayout& L, void* scratch, int64_t cap_entries, void* stream);
+/// This thread's grouped calls launch SwiGLU/down plain (no programmatic dependents) while off; the bits are the
+/// same. The peer stream turns it off: there, a dependent launch never completes while the main graph runs.
+bool native_grouped_set_dependents(bool on);   // returns the previous value, for save/restore
+/// This thread's grouped calls run a gateless MXFP4 expert's up rows (latent 768), squared ReLU and q8_1 blocks in one
+/// kernel while on (the default) and as the gate/up kernel then the squared ReLU while off; the bits are the same. For
+/// tests that compare the two.
+bool native_grouped_set_relu2_fused(bool on);   // returns the previous value, for save/restore
 
 /// The bench only: the kernel layout (EXP_MODE values; -1 = the environment's) and the phase
 /// (0 all, 1 gate/up + SwiGLU + quantize, 2 down).

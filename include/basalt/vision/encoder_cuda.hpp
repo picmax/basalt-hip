@@ -28,9 +28,15 @@ public:
     /// `attach` places the weights and the work buffers for `max_tokens` merged tokens in the device region
     /// [arena, arena + bytes) (at least `arena_bytes(max_tokens)`) and uploads the weights.  `detach` waits for the
     /// stream and forgets the region; the encoder can attach to another region (or this one again) afterwards.
+    /// When `pinned` is requested and the driver refuses page-locked memory, `stage` logs a warning and falls back to
+    /// pageable host memory.
     bool stage(const Mmproj& mp, bool pinned, std::string& err);
     bool create(std::string& err);
     size_t weights_bytes() const;
+    /// Whether the staged weight image is page-locked (false when the driver refused pinning and the image is pageable).
+    bool weights_pinned() const;
+    /// Test hook: makes the next `stage` with `pinned` see the driver refuse page-locked memory.
+    void set_fail_pinned_weights(bool fail);
     size_t arena_bytes(int max_tokens) const;
     bool attach(void* arena, size_t bytes, int max_tokens, std::string& err);
     void detach();
@@ -38,7 +44,9 @@ public:
     /// As CpuEncoder::encode (a picture's 768-wide rows or a video group's 1536-wide ones); the taps copy to the host
     /// and are for parity runs only.
     bool encode(const std::vector<float>& patches, Size canvas, std::vector<float>& out, const TapFn& tap = {});
-    /// As CpuEncoder::encode_padded (the class-token tower): the picture's bytes go to the device, which cuts the patch rows.
+    /// A tower that reads the picture itself: the picture's bytes go to the device, which cuts the patch rows. The
+    /// class-token tower as CpuEncoder::encode_padded (the picture padded to whole cells); the pooled tower takes a picture
+    /// of whole cells of k x k patches and gives a row per cell, the cells in raster order.
     bool encode_padded(const Image& img, std::vector<float>& out, const TapFn& tap = {});
 
     /// Device bytes held by the weights and the work buffers.

@@ -159,7 +159,8 @@ class Concurrent(Slots):
 
     def test_stop_strings_are_per_request(self):
         self.start({"alpha": "keep going STOP and more text", "beta": "keep going STOP and more text"})
-        ts, res = self.run_all([lambda: self.chat("alpha", stop=["STOP"]), lambda: self.chat("beta")])
+        ts, res = self.run_all([lambda: self.chat("alpha", stop=["STOP"], max_tokens=400),
+                                lambda: self.chat("beta", max_tokens=400)])
         for t in ts:
             t.join(10)
         self.assertEqual(res[0].strip(), "keep going")
@@ -224,7 +225,7 @@ class SlotRows(Slots):
 
     def test_a_slot_reads_before_it_decodes(self):
         self.start({"go": "word " * 5}, delay=0.2)
-        ts, _ = self.run_all([lambda: self.chat("go slowly")])
+        ts, _ = self.run_all([lambda: self.chat("go slowly", max_tokens=400)])
         reading = self.busy_rows(1, "one slot busy")[0]
         self.assertEqual((reading["state"], reading["generated"]), ("prefill", 0))
         self.assertGreater(reading["prompt_tokens"], 0)
@@ -236,11 +237,12 @@ class SlotRows(Slots):
     def test_an_idle_slot_keeps_the_last_requests_context_and_drafts(self):
         self.Engine = Drafting
         self.start({"go": "word " * 20}, delay=0.03)
-        ts, res = self.run_all([lambda: self.chat("go a")])
+        ts, res = self.run_all([lambda: self.chat("go a", reasoning_budget_tokens=25)])
         slot = self.busy_rows(1, "one slot busy")[0]["id"]
         ts[0].join(10)
         kept = self.get("/slots")[slot]
-        self.assertEqual((kept["state"], kept["drafts_offered"], kept["drafts_accepted"]), ("idle", 40, 30))
+        # The thinking pass and the continuation each return a fresh DONE with 40 offered and 30 accepted.
+        self.assertEqual((kept["state"], kept["drafts_offered"], kept["drafts_accepted"]), ("idle", 80, 60))
         self.assertGreater(kept["ctx_used"], 20)
         self.assertEqual(self.get("/slots")[(slot + 1) % 3]["drafts_offered"], None)
 
@@ -314,47 +316,61 @@ class Admission(unittest.TestCase):
         q.leave(a)
         self.assertTrue(q.may_go(b))
 
-    def test_overtaking_is_bounded(self):
-        q = AdmissionQueue(overtake_max=2)
+    def test_only_eligible_waiters_hold_the_line(self):
+        q = AdmissionQueue()
+        pinned = q.join("A")
+        ordinary = q.join()
+        same_session = q.join("A")
+        other_session = q.join("B")
+        busy = {"A"}
+
+        self.assertFalse(q.may_go(pinned, busy))
+        self.assertTrue(q.may_go(ordinary, busy))
+        self.assertFalse(q.may_go(other_session, busy), "the oldest eligible request still goes first")
+        q.leave(ordinary)
+        self.assertTrue(q.may_go(other_session, busy))
+        self.assertEqual(len(q), 3, "blocked requests stay in the line")
+        self.assertTrue(q.may_go(pinned, set()), "the freed pin retains its original position")
+        self.assertFalse(q.may_go(same_session, set()))
+        self.assertFalse(q.may_go(other_session, set()))
+        q.leave(pinned)
+        self.assertTrue(q.may_go(same_session, set()))
+
+    def test_no_overtaking(self):
+        q = AdmissionQueue()
         head = q.join()
         rest = [q.join() for _ in range(3)]
-        self.assertEqual([q.may_go(w, hit=True) for w in rest], [True, True, False])
-        self.assertFalse(q.may_go(rest[0]))             # without a hit it still waits its turn
+        self.assertEqual([q.may_go(w) for w in rest], [False, False, False])
         self.assertTrue(q.may_go(head))
 
 
-class ParallelOption(unittest.TestCase):
+class MaxRunningOption(unittest.TestCase):
     def parse(self, *argv):
         return model_settings(build_parser(), list(argv))[0]
 
-    def test_default_is_one_and_adds_no_engine_flag(self):
+    def test_default_adds_no_engine_flag(self):
         a, _, file_engine, cli_engine = self.parse("--mock-engine")
-        self.assertFalse(a.parallel)
-        self.assertNotIn("--batch", file_engine + cli_engine)
-        _, _, _, cli_engine = self.parse("--mock-engine", "--parallel", "1")
-        self.assertNotIn("--batch", cli_engine)
+        self.assertFalse(a.max_running)
+        self.assertNotIn("--max-running", file_engine + cli_engine)
 
-    def test_maps_to_the_engine_batch(self):
-        _, _, _, cli_engine = self.parse("--mock-engine", "--parallel", "4")
-        self.assertEqual(cli_engine[:2], ["--batch", "4"])
+    def test_maps_to_its_engine_flag(self):
+        _, _, _, cli_engine = self.parse("--mock-engine", "--max-running", "8")
+        self.assertEqual(cli_engine[:2], ["--max-running", "8"])
 
     def test_range(self):
         for bad in ("0", "65", "x"):
             with self.assertRaises(SystemExit):
-                self.parse("--mock-engine", "--parallel", bad)
+                self.parse("--mock-engine", "--max-running", bad)
 
-    def test_config_file_server_section(self):
+    def test_config_file_model_entry(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "c.json"
-            p.write_text(json.dumps({"models": [{"model": "m", "parallel": 3}]}))
+            p.write_text(json.dumps({"models": [{"model": "m", "max-running": 3}]}))
             a, _, file_engine, cli_engine = self.parse("--config", str(p))
-            self.assertEqual((a.parallel, file_engine[:2], "--batch" in cli_engine), (3, ["--batch", "3"], False))
-            _, _, file_engine, cli_engine = self.parse("--config", str(p), "--parallel", "2")
-            self.assertEqual(cli_engine[:2], ["--batch", "2"])
-            p.write_text(json.dumps({"models": [{"model": "m", "parallel": 3}], "engine": {"batch": 2}}))
-            with self.assertRaises(ValueError):
-                self.parse("--config", str(p))
+            self.assertEqual((a.max_running, file_engine[:2], "--max-running" in cli_engine), (3, ["--max-running", "3"], False))
+            _, _, file_engine, cli_engine = self.parse("--config", str(p), "--max-running", "2")
+            self.assertEqual(cli_engine[:2], ["--max-running", "2"])
 
 
 if __name__ == "__main__":

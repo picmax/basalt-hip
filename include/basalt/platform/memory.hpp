@@ -5,9 +5,13 @@
 // minimum plus VirtualLock on Windows.
 #pragma once
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace basalt::platform {
 
@@ -35,8 +39,92 @@ void* alloc_aligned(size_t bytes, size_t alignment);
 void free_aligned(void* p);
 
 /// Hints to the OS to back [p, p + bytes) with transparent huge pages when available (MADV_HUGEPAGE on Linux;
-/// no-op on Windows). A hint, never an error; null pointers and ranges smaller than 2 MiB are ignored.
+/// no-op on Windows). A hint, never an error; null pointers and ranges smaller than 2 MiB are ignored. On Linux,
+/// under a stalling defrag policy (`madvise`, `defer+madvise`, `always`), the hint is budgeted to the kernel's ready
+/// contiguous 2 MiB pages (outside CMA, within cgroup non-reclaim headroom, minus a watermark margin and prior
+/// unfaulted grants) so faults stay on the fast path instead of triggering synchronous reclaim and compaction. When
+/// both `enabled` and `defrag` are `always`, any unbudgeted tail receives MADV_NOHUGEPAGE so default faults do not
+/// stall either.
 void advise_hugepages(void* p, uint64_t bytes);
+/// The opposite hint: base pages for [p, p + bytes) whatever the system default (MADV_NOHUGEPAGE on Linux; no-op on
+/// Windows).
+void advise_no_hugepages(void* p, uint64_t bytes);
+
+/// Whether a block of 2 MiB or more can ask for transparent huge pages here: Linux with the kernel's mode "always" or
+/// "madvise". Never on Windows or macOS, or with the mode "never". Read once, so the answer is the same for the life of the
+/// process: a caller may choose how to allocate by it and release the same way.
+bool hugepages_on_request();
+
+/// Whether the huge-page hint is held back from (all or part of) a region that is about to be filled (the defrag
+/// policy would stall the fill): what is not hinted fills on base pages, and `collapse_hugepages` gives it its huge
+/// pages afterwards.
+bool hugepage_hint_withheld();
+
+/// What `collapse_hugepages` did.
+enum class Collapse {
+    Done,        ///< the range's 2 MiB parts were collapsed into huge pages (MADV_COLLAPSE)
+    Deferred,    ///< MADV_COLLAPSE is not available: the range is marked MADV_HUGEPAGE for khugepaged to collapse
+    Unavailable  ///< no transparent huge pages here (not Linux, THP off) or the kernel refused
+};
+
+/// Collapses the 2 MiB-aligned part of [p, p + bytes), a filled anonymous region, into transparent huge pages once
+/// its fill is done, so the fill itself never waits on compaction. Blocks while the kernel compacts: call it from a
+/// thread the load does not wait for. Pages the kernel cannot move (pinned for the GPU) stay as they are.
+Collapse collapse_hugepages(void* p, uint64_t bytes);
+
+/// The transparent-hugepage mode named in `line`, one line of /sys/kernel/mm/transparent_hugepage/{defrag,enabled}
+/// ("always defer defer+madvise [madvise] never"): the bracketed token is the mode in effect. Empty when the line
+/// names none.
+std::string thp_defrag_mode(std::string_view line);
+
+/// Whether a huge-page fault that finds no free huge page would reclaim and compact memory synchronously in the
+/// faulting thread under the defrag mode `mode`: `always` does it for every fault, `madvise` and
+/// `defer+madvise` for MADV_HUGEPAGE ranges. `defer` and `never` fail fast and leave the work to kcompactd, and
+/// an unknown mode reads as no stall.
+bool thp_defrag_stalls(std::string_view mode);
+
+/// Whether unmarked anonymous faults also reclaim and compact synchronously when no free huge page is ready
+/// (`enabled == "always"` and `defrag == "always"`).
+bool thp_default_faults_stall(std::string_view enabled, std::string_view defrag);
+
+/// Ready contiguous huge-page bytes of size `huge_size` (default 2 MiB; read from `hpage_pmd_size` on Linux so
+/// 4 KiB / 16 KiB / 64 KiB kernels all check their real PMD order) parsed from `/proc/buddyinfo` given base
+/// `page_size`. Skips `zone DMA`, and skips `zone DMA32` on nodes that have `Normal`/`Movable`/`HighMem` (where
+/// `lowmem_reserve` protects `DMA32` from user THP faults); across multiple populated NUMA nodes, returns the
+/// smallest populated node's ready bytes times the populated node count so one fragmented node cannot stall faults.
+/// Returns 0 on malformed text or invalid `page_size` / `huge_size`.
+uint64_t thp_ready_huge_bytes(std::string_view buddyinfo, uint64_t page_size, uint64_t huge_size = 2ull << 20);
+
+/// Inputs for deciding how many bytes of a huge-page request can safely take MADV_HUGEPAGE without triggering
+/// synchronous reclaim or compaction under a stalling defrag policy.
+struct ThpBudgetInput {
+    std::string_view enabled;
+    std::string_view defrag;
+    uint64_t request = 0;
+    uint64_t ready_huge = 0;
+    uint64_t mem_free = 0;
+    uint64_t cma_free = 0;
+    uint64_t cgroup_free = ~uint64_t{0};
+    uint64_t total_ram = 0;
+    uint64_t outstanding = 0;
+    uint64_t huge_size = 2ull << 20;
+};
+
+/// How many bytes (a multiple of `in.huge_size`, at most `in.request`) may safely receive MADV_HUGEPAGE without stalling.
+uint64_t thp_safe_huge_bytes(const ThpBudgetInput& in);
+
+/// Tracks unfaulted THP grants across sequential allocations before demand-faulting fills them. Uses this process's
+/// resident size (`rss_bytes`) growth and virtual size (`vsize_bytes`) shrinkage to retire materialized or unmapped
+/// grants without being skewed by other processes' memory changes.
+struct ThpBudgetTracker {
+    bool initialized = false;
+    uint64_t last_rss = 0;
+    uint64_t last_vsize = 0;
+    uint64_t outstanding = 0;
+
+    uint64_t reserve(ThpBudgetInput in, uint64_t rss_bytes, uint64_t vsize_bytes);
+    void release(uint64_t bytes);
+};
 
 /// Asks the OS to give back what it holds for [off, off + bytes) of a mapped file view that starts at `base` and is
 /// `view_bytes` long: the range widened to whole pages, because those are what can be given back, and clipped to the
@@ -59,6 +147,11 @@ void* alloc_region(uint64_t bytes, RegionBacking& got, std::string& note, const 
                    uint64_t shared_hash, void*& mapping_base, uint64_t& mapping_bytes);
 /// Releases what `alloc_region` returned through `mapping_base` and `mapping_bytes`. A null is fine.
 void free_region(void* mapping_base, uint64_t mapping_bytes);
+/// A shared arena can outlive a replacement of its source at the same path. Empty if unavailable.
+std::string arena_source_version(const std::string& path);
+/// The source version recorded after a complete fill, or zero for an unfinished or incompatible region.
+uint64_t shared_region_fill_id(const void* mapping_base, uint64_t shared_hash);
+void mark_shared_region_filled(void* mapping_base, uint64_t shared_hash, uint64_t fill_id);
 
 /// The most host memory the GPU may map page-locked before its shared-memory segment is full, when the OS limits it
 /// beneath the driver's own refusal (`why` names where the figure comes from); false when it does not, and the driver's
@@ -66,8 +159,9 @@ void free_region(void* mapping_base, uint64_t mapping_bytes);
 bool pin_budget(uint64_t& limit, std::string& why, const char* luid = nullptr,
                 uint32_t node_mask = 0, bool shared_mapping = false);
 
-// Portable registrations consume each WDDM adapter's non-local budget. Host VMM instead backs the CPU tier
-// without registering the same pages on every adapter; other platforms keep their existing allocation path.
+// Portable registrations consume each WDDM adapter's host-side non-local budget where it has one; an adapter with no
+// dedicated video memory has none, and there the driver's own refusal is the limit. Host VMM instead backs the
+// CPU tier without registering the same pages on every adapter; other platforms keep their existing allocation path.
 #if defined(_WIN32)
 inline constexpr bool kBoundHostRegistration = true;
 inline constexpr bool kPreferHostVmm = true;
@@ -102,10 +196,61 @@ bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64
 
 /// the RAM this process can get.  `available`: MemAvailable, lowered to the room under the tightest cgroup limit;
 /// `cgroup_limit`: that tightest limit itself (v2 memory.max of the group and its ancestors, or v1
-/// memory.limit_in_bytes), ~0 when there is none - what a container can never exceed.
+/// memory.limit_in_bytes), ~0 when there is none - what a container can never exceed.  `pinnable`: the part of
+/// `available` that page-locked memory may take: the CMA pageblocks (the larger of CmaTotal and CmaFree) are left out,
+/// since a long-term pin moves its pages out of them and never into them.  `free`, `cma_free` and `cma_total`: the
+/// host's free pages (MemFree), the free pages in its CMA pageblocks (CmaFree) and their size (CmaTotal), 0 where the
+/// OS gives none of them; they are read even when a cgroup file is malformed.  `host_available` and `host_pinnable`:
+/// the host readings before any cgroup cap; `cgroup_available`: the tightest cgroup room (~0 when unlimited).
 struct HostMemory {
     uint64_t available = 0;
     uint64_t cgroup_limit = ~uint64_t{0};
+    uint64_t pinnable = 0;
+    uint64_t free = 0, cma_free = 0, cma_total = 0;
+    uint64_t cgroup_free = ~uint64_t{0};
+    uint64_t host_available = 0;
+    uint64_t host_pinnable = 0;
+    uint64_t cgroup_available = ~uint64_t{0};
+    // Siblings share every ancestor above the visible leaf. Even a looser ancestor can bind after the full reserve.
+    uint64_t ancestor_available = ~uint64_t{0}, ancestor_limit = ~uint64_t{0};
+    // Where the OS charges allocations to a commit limit (Windows, commit_limited_memory): the free physical RAM and the
+    // free commit charge. The host readings above are then the smaller of the two, because a new allocation takes both.
+    // 0 and ~0 where there is no such limit.
+    uint64_t physical_available = 0;
+    uint64_t commit_available = ~uint64_t{0};
+
+    /// Whether the commit charge, not the RAM, is what bounds a new allocation.
+    bool commit_short() const { return physical_available > commit_available; }
+
+    /// The same reading without the commit bound, for what judges the RAM and allocates nothing: the load watchdog, the
+    /// RAM guard, the file cache. The driver charges GPU memory to the commit charge, so a low commit charge says nothing
+    /// about the RAM. This reading itself where there is no commit limit.
+    HostMemory physical() const {
+        HostMemory m = *this;
+        if (physical_available == 0) return m;
+        m.available = m.pinnable = m.host_available = m.host_pinnable = physical_available;
+        m.physical_available = 0;
+        m.commit_available = ~uint64_t{0};
+        return m;
+    }
+
+    uint64_t shared_room(bool pinned) const {
+        const uint64_t host = host_available ? (pinned ? host_pinnable : host_available) : (pinned ? pinnable : available);
+        return std::min(host, ancestor_available);
+    }
+
+    /// Placement by capacity ignores current usage but preserves both the shared and leaf ceilings.
+    HostMemory capacity(uint64_t physical) const {
+        HostMemory m;
+        const uint64_t cma = host_available > host_pinnable ? host_available - host_pinnable : 0;
+        m.host_available = physical;
+        m.host_pinnable = physical > cma ? physical - cma : 0;
+        m.ancestor_available = m.ancestor_limit = ancestor_limit;
+        m.cgroup_available = m.cgroup_limit = cgroup_limit;
+        m.available = std::min(physical, cgroup_limit);
+        m.pinnable = std::min(m.host_pinnable, cgroup_limit);
+        return m;
+    }
 };
 
 /// This reads `meminfo`, `self_cgroup` and the cgroup tree under `cgroup_root` (the parameters are for tests; an
@@ -121,6 +266,19 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo = "", const
 /// The RAM this process can get without paging, in bytes (0 when unknown): host_available_memory of the system's own
 /// files, so a container's memory limit lowers it as it does the RAM tiers' plan; the OS reading where that fails.
 uint64_t available_memory();
+/// The same reading for page-locked memory: HostMemory::pinnable, or the OS reading less the CMA pageblocks where that
+/// fails.
+uint64_t pinnable_memory();
+/// Page-locked host memory available right now, or nullopt when the OS gives no reading.
+/// Distinguishes a known zero (e.g. all free RAM in CMA pageblocks) from an unknown reading.
+std::optional<uint64_t> known_pinnable_memory();
+/// What the OS could still commit, as a note for a failed allocation's message: "; <free> of commit charge free out of
+/// <limit> (RAM plus page file), <ram> of RAM".  Windows charges GPU allocations and page-locked RAM to that limit, so
+/// the note tells a full commit charge from a lack of RAM.  Empty where allocations are not charged to a commit limit.
+std::string commit_headroom_note();
+/// Commit charge still available to allocate (RAM plus page file less committed bytes), or nullopt where allocations
+/// are not charged to a commit limit or the reading fails.
+std::optional<uint64_t> available_commit();
 
 /// The RAM left free for the rest of the system (--ram-reserve-mib): the expert tiers leave it, and while serving the
 /// RAM guard holds that line.  0: nothing is kept and the guard is off.
@@ -128,16 +286,121 @@ uint64_t ram_reserve();
 void set_ram_reserve(uint64_t bytes);
 inline constexpr uint64_t kDefaultRamReserveBytes = 2ull << 30;
 
+/// Below this much available RAM a running request stops whatever the stall reading says: what a request still
+/// allocates (its own buffers, a checkpoint) plus room for the OS to compress or drop other programs' idle pages.
+inline constexpr uint64_t kRamHardFloor = 1ull << 30;
+/// The hard floor paired with a serving guard `floor`: `kRamHardFloor` for reserves of 2 GiB and above, and
+/// `floor / 2` below that so an explicit smaller `--ram-reserve-mib` (such as 1024) still keeps a `Low` grace
+/// window between the guard and the hard floor.
+inline uint64_t ram_hard_floor(uint64_t floor) {
+    const uint64_t half = floor / 2;
+    return half < kRamHardFloor ? half : kRamHardFloor;
+}
+
+/// Reserve held below the leaf limit: `--ram-reserve-mib` protects shared RAM while the container keeps at most
+/// the default headroom (or a smaller explicit reserve) below its own ceiling.
+inline uint64_t cgroup_ram_reserve(uint64_t reserve) {
+    return reserve < kDefaultRamReserveBytes ? reserve : kDefaultRamReserveBytes;
+}
+
+/// The host and all ancestors keep the full reserve. Only the visible leaf gets the smaller cushion.
+inline uint64_t ram_usable(const HostMemory& m, uint64_t reserve, bool pinned = true) {
+    const uint64_t host = m.shared_room(pinned);
+    const uint64_t host_room = host > reserve ? host - reserve : 0;
+    if (m.cgroup_available == ~uint64_t{0}) return host_room;
+    const uint64_t cg_res = cgroup_ram_reserve(reserve);
+    const uint64_t cg_room = m.cgroup_available > cg_res ? m.cgroup_available - cg_res : 0;
+    return host_room < cg_room ? host_room : cg_room;
+}
+
+/// Binding `(available, floor)` pair for the serving RAM guard and conversation admission. `commit`: `available` is the
+/// free commit charge, not RAM.
+struct RamGuardReading {
+    uint64_t available = 0;
+    uint64_t floor = 0;
+    bool cgroup = false;
+    bool commit = false;
+};
+
+/// Picks the tighter of the host reading against `host_floor` and any finite cgroup reading against `cg_floor`:
+/// prefers critical over low, then the larger deficit, then the smaller margin.
+inline RamGuardReading ram_guard_reading_for(const HostMemory& m, uint64_t host_floor, uint64_t cg_floor) {
+    const uint64_t host = m.shared_room(false);
+    if (m.cgroup_available == ~uint64_t{0}) return {host, host_floor, false, m.commit_short()};
+    const uint64_t cg = m.cgroup_available;
+    const uint64_t host_def = host < host_floor ? host_floor - host : 0;
+    const uint64_t cg_def = cg < cg_floor ? cg_floor - cg : 0;
+    if (host_def > 0 || cg_def > 0) {
+        const bool host_crit = host_def > 0 && host < ram_hard_floor(host_floor);
+        const bool cg_crit = cg_def > 0 && cg < ram_hard_floor(cg_floor);
+        if (cg_crit != host_crit) return cg_crit ? RamGuardReading{cg, cg_floor, true} : RamGuardReading{host, host_floor, false};
+        return cg_def >= host_def ? RamGuardReading{cg, cg_floor, true} : RamGuardReading{host, host_floor, false};
+    }
+    const uint64_t host_margin = host - host_floor;
+    const uint64_t cg_margin = cg - cg_floor;
+    return cg_margin <= host_margin ? RamGuardReading{cg, cg_floor, true} : RamGuardReading{host, host_floor, false};
+}
+
+/// Picks the tighter of the host reading against `floor + extra` and any finite cgroup reading against
+/// `cgroup_ram_reserve(floor) + extra`.
+inline RamGuardReading ram_guard_reading(const HostMemory& m, uint64_t floor, uint64_t extra = 0) {
+    auto sat_add = [](uint64_t a, uint64_t b) { return a > ~uint64_t{0} - b ? ~uint64_t{0} : a + b; };
+    return ram_guard_reading_for(m, sat_add(floor, extra), sat_add(cgroup_ram_reserve(floor), extra));
+}
+
+/// Effective reserve deducted from `m.pinnable` (or `m.available` when `!pinned`).
+inline uint64_t effective_ram_reserve(const HostMemory& m, uint64_t reserve, bool pinned = true) {
+    const uint64_t avail = pinned ? m.pinnable : m.available;
+    const uint64_t usable = ram_usable(m, reserve, pinned);
+    if (usable == 0) {
+        const uint64_t host = m.host_available > 0 ? (pinned ? m.host_pinnable : m.host_available)
+                                                   : (pinned ? m.pinnable : m.available);
+        HostMemory domain = m;
+        domain.host_available = host;
+        domain.available = host;
+        return ram_guard_reading(domain, reserve).floor;
+    }
+    return avail > usable ? avail - usable : 0;
+}
+
 /// The expert bytes one prompt chunk may read from the expert file for the slots it borrows from the GPU cache (the
 /// chunk is sized to stay within it).
 inline constexpr uint64_t kPromptFileReadBytes = 3584ull << 20;
 
-/// The RAM a page-locked or fully resident allocation may take now: available_memory() less ram_reserve().  `known`
-/// is false when the OS gives no reading (nothing is refused then).
-uint64_t ram_budget(bool* known = nullptr);
+/// The RAM a page-locked or fully resident allocation may take now: HostMemory::pinnable (`available` when it is not
+/// `pinned`) less ram_reserve().  `known` is false when the OS gives no reading (nothing is refused then).
+uint64_t ram_budget(bool* known = nullptr, bool pinned = true);
 
-/// Polls available_memory() until `stop_memory_watchdog`.  Below `floor_bytes` it prints a `basalt error:` line and
-/// _exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.
+/// Commit charge left below which the OS is asked whether it still commits memory: a few of the buffers a load or a
+/// request allocates.
+inline constexpr uint64_t kCommitFloor = 64ull << 20;
+/// Whether the OS commits `bytes` more now: they are committed and given back at once, untouched. Windows makes a
+/// system-managed page file larger when a commit needs it. Always true where there is no commit limit.
+bool can_commit(uint64_t bytes);
+/// Whether the commit charge is used up: `free` is under kCommitFloor and the OS refuses that much more (`commits`, a
+/// parameter for tests). The free figure alone does not say so, since the page file may still grow.
+inline bool commit_exhausted(uint64_t free, bool (*commits)(uint64_t) = can_commit) {
+    return free < kCommitFloor && !commits(kCommitFloor);
+}
+/// The error for a used-up commit charge: "commit charge used up<doing><commit_headroom_note()>; make the page file larger".
+std::string commit_exhausted_message(const std::string& doing);
+
+/// The free RAM the load watchdog keeps under a --ram-reserve-mib of `reserve`: kRamHardFloor, or a smaller reserve
+/// itself, so a load is not held to more than was asked for. 0 (the guard off): no watchdog, as while serving.
+inline uint64_t load_ram_floor(uint64_t reserve) { return reserve < kRamHardFloor ? reserve : kRamHardFloor; }
+
+/// What ends a load at the reading `m`: too little RAM left (`floor`), or no commit charge. A low commit charge ends
+/// nothing by itself: the load's GPU memory is charged to it, and what is left may be all the load still needs.
+enum class LoadStop { None, Ram, Commit };
+inline LoadStop load_stop(const HostMemory& m, uint64_t floor, bool (*commits)(uint64_t) = can_commit) {
+    if (floor == 0) return LoadStop::None;
+    const uint64_t ram = m.physical().available;
+    if (ram > 0 && ram < floor) return LoadStop::Ram;
+    return commit_exhausted(m.commit_available, commits) ? LoadStop::Commit : LoadStop::None;
+}
+
+/// Polls the free memory until `stop_memory_watchdog`.  When load_stop says so it prints a `basalt error:` line and
+/// hard_exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.  A floor of 0 starts nothing.
 void start_memory_watchdog(uint64_t floor_bytes);
 /// Tells the watchdog the load builds a resident RAM copy of the experts (`resident`) and how big it is so far, so
 /// its error names the copy's cap instead of the resident mode.
@@ -165,16 +428,6 @@ inline bool reclaim_due(uint64_t avail, uint64_t floor, uint64_t lead, uint64_t 
 /// a request waits a while before it starts. `Critical`: where a running request stops.
 enum class RamLevel { Ok, Low, Critical };
 
-/// Below this much available RAM a running request stops whatever the stall reading says: what a request still
-/// allocates (its own buffers, a checkpoint) plus room for the OS to compress or drop other programs' idle pages.
-inline constexpr uint64_t kRamHardFloor = 1ull << 30;
-/// The hard floor paired with a serving guard `floor`: `kRamHardFloor` for reserves of 2 GiB and above, and
-/// `floor / 2` below that so an explicit smaller `--ram-reserve-mib` (such as 1024) still keeps a `Low` grace
-/// window between the guard and the hard floor.
-inline uint64_t ram_hard_floor(uint64_t floor) {
-    const uint64_t half = floor / 2;
-    return half < kRamHardFloor ? half : kRamHardFloor;
-}
 /// The shares of time (percent, averaged over ten seconds) in which some task, or every task, waited on memory, above
 /// which RAM below the guard's floor is critical: tasks then wait on memory most of the time (thrashing). One program
 /// reclaiming into compressed swap stays below them, even when it is the only task running and so stalls `full` too.
@@ -221,6 +474,21 @@ struct BelowFloorClock {
     }
 };
 
+/// A polling sample belongs to the running period in which it was started. Pause transitions are serialized by the
+/// judgement lock; polling takes an epoch without holding that lock during OS reads or view reclamation.
+class RamGuardEpoch {
+    std::atomic<uint64_t> epoch_{0};
+
+public:
+    uint64_t sample() const { return epoch_.load(); }
+    static bool paused(uint64_t epoch) { return (epoch & 1) != 0; }
+    bool accepts(uint64_t epoch) const { return !paused(epoch) && sample() == epoch; }
+    void set_paused(bool pause) {
+        const uint64_t epoch = sample();
+        if (pause != paused(epoch)) epoch_.store(epoch + 1);
+    }
+};
+
 /// The guard's level for an available-RAM reading `avail` (0 = unknown) against `floor`, the hard floor `hard` and
 /// the stall reading. Without a stall reading, below the floor is critical once the reading has stayed there for
 /// `below_ms` >= kRamSustainedMs; a shorter dip is low. Under the hard floor it is critical at once.
@@ -244,16 +512,59 @@ inline bool ram_admit_waits(RamLevel level, uint64_t waited_ms, uint64_t limit_m
 std::string ram_stop_message(uint64_t avail, uint64_t floor, uint64_t hard, const MemoryStalls& stalls,
                              uint64_t others, uint64_t own);
 
-/// While serving: polls available_memory() against `floor_bytes` (and, below it, memory_stalls()) and keeps the
+/// What the RAM guard with the floor `floor` judges at the reading `m`: the RAM against its floor, or, once the commit
+/// charge is used up, that charge against kCommitFloor (critical: the request's next allocation would end the engine).
+inline RamGuardReading guard_reading(const HostMemory& m, uint64_t floor, bool (*commits)(uint64_t) = can_commit) {
+    if (floor > 0 && commit_exhausted(m.commit_available, commits)) return {m.commit_available, kCommitFloor, false, true};
+    return ram_guard_reading(m.physical(), floor);
+}
+/// "RAM low (N MiB free < N MiB guard)", or the commit charge's words for a reading of it.
+std::string ram_low_text(uint64_t avail, uint64_t floor, bool commit);
+
+/// While serving: polls the free memory against `floor_bytes` (and, below it, memory_stalls()) and keeps the
 /// level for ram_guard_level. Nothing is shrunk or exited here; the serve loop acts on the level.
 void start_ram_guard(uint64_t floor_bytes);
-/// The level of the guard's last reading; `avail`, `floor` and `stalls` get the reading it was judged on.
-RamLevel ram_guard_level(uint64_t* avail = nullptr, uint64_t* floor = nullptr, MemoryStalls* stalls = nullptr);
-/// How many times the reading has gone below the floor since the guard started: the serve loop sheds once per drop.
+/// Whether the free commit charge is below the guard's floor. Parked conversations then leave RAM, which gives their
+/// charge back, but no request waits or stops for it.
+bool ram_guard_commit_low();
+/// The level of the guard's last reading. Requesting `avail`, `stalls`, `cgroup` or `commit` returns fields from that sample.
+/// A floor-only read returns the configured floor.
+RamLevel ram_guard_level(uint64_t* avail = nullptr, uint64_t* floor = nullptr, MemoryStalls* stalls = nullptr,
+                         bool* cgroup = nullptr, bool* commit = nullptr);
+/// How many times the RAM or the commit charge has gone below the floor since the guard started: the serve loop sheds
+/// once per drop.
 uint64_t ram_guard_drops();
 /// Pauses the guard (`paused`): its readings are not judged, and the level stays the last one judged; for a sleeping
 /// engine, whose GPU state the driver holds in RAM until the wake. Unpausing judges a fresh reading before it returns.
 void ram_guard_pause(bool paused);
+/// A successful Windows reading is bounded by both free physical RAM and remaining commit.
+/// Zero means a failed query to the guard and the RAM planner. Encode exhaustion as one byte,
+/// below a single page, so the guard still sees the hard floor and the planner sees a known limit.
+inline uint64_t capped_commit_available(uint64_t avail_phys, uint64_t avail_commit) {
+    const uint64_t available = avail_phys < avail_commit ? avail_phys : avail_commit;
+    return available == 0 ? 1 : available;
+}
+
+/// The reading of an OS with a commit limit: `avail_phys` bytes of free RAM, `avail_commit` of free commit charge.
+inline HostMemory commit_limited_memory(uint64_t avail_phys, uint64_t avail_commit) {
+    HostMemory m;
+    m.available = m.pinnable = m.host_available = m.host_pinnable = capped_commit_available(avail_phys, avail_commit);
+    m.physical_available = avail_phys == 0 ? 1 : avail_phys;
+    m.commit_available = avail_commit;
+    return m;
+}
+
+/// Minimum allocation size backed directly by the OS on platforms whose CRT heap retains freed large blocks.
+constexpr size_t kReclaimableAllocThreshold = 256 * 1024;
+
+/// Allocates `bytes` of writable host memory that returns to the OS immediately on `free_reclaimable`.
+/// On Windows, blocks at or above `kReclaimableAllocThreshold` use VirtualAlloc/VirtualFree so releasing parked
+/// conversation buffers returns commit charge instead of stranding it in the CRT heap. Smaller blocks and POSIX
+/// builds (where glibc uses mmap/munmap for large blocks) fall back to `::operator new`.
+/// Throws `std::bad_alloc` on failure.
+void* alloc_reclaimable(size_t bytes);
+void free_reclaimable(void* p, size_t bytes) noexcept;
+
 /// Hands the heap's free pages back to the OS (best effort).
 void release_free_heap();
 /// A mapped file view the guard gives back (drop_mapped_view) when a reading comes within 1 GiB of its floor, then
@@ -262,6 +573,10 @@ void release_free_heap();
 /// them in MemAvailable; without this the guard would stop a request over pages the OS can reclaim.
 /// A null `base` withdraws the view; once that returns, the guard no longer touches it, so it can be unmapped.
 void ram_guard_reclaim_view(const void* base, uint64_t bytes);
+
+/// Gives that view back now, whatever the reading: for an admission that needs more free RAM than the guard's lead
+/// covers (a long conversation's image), so that it is not refused over pages the OS can reclaim.
+void ram_guard_reclaim_now();
 
 /// Whether the OS file cache could keep the `read_bytes` the expert file is read for, beside
 /// `arena_bytes` of RAM held by the engine's own copy of the experts and `margin` for everything else, with `avail`

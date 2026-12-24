@@ -17,8 +17,13 @@
 // A drafter with stated chances against a lookup proposal (choose_window):
 //  12. no proposal keeps the drafter's window; a long, reliable copy takes a wider window than confident drafts would;
 //  13. a short copy that keeps failing loses to confident drafts; windows past 8 rows stay within the cap.
+// Drafting against plain rounds (draft_next, observe_round):
+//  14. drafting that commits more tokens per ms than plain rounds keeps drafting (after a short plain probe);
+//  15. drafting that loses pauses for most rounds, measures itself again, and drafts again when its rounds get cheap;
+//  16. an untimed policy always drafts.
 #include "basalt/spec/draft_policy.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <random>
 
@@ -53,7 +58,7 @@ int run(DraftPolicy& p, float stated, float q, int rounds, double (*c)(int)) {
 }
 }  // namespace
 
-int main() {
+int run_draft_policy_test() {
     std::printf("draft_policy_test\n");
     {
         DraftPolicy p(6);
@@ -151,6 +156,27 @@ int main() {
         const float sure[7] = {0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f};
         check(!p.choose_window(sure, 7, 5, 4).lookup, "drafter vs lookup: a failing short copy loses to sure drafts");
     }
+    {   // The cost of a second row is 0.35. Both near ties are inside the 1.5% rate band.
+        DraftPolicy p(DraftPolicy::kMaxT, 0.03, true, 1.0, true);
+        DraftPolicy ordinary(DraftPolicy::kMaxT), fixed(DraftPolicy::kMaxT, 0.03, false, 1.0, true);
+        const float below = 0.34f, above = 0.36f, weak = 0.30f, strong = 0.69f;
+        for (int i = 0; i < 7; ++i) p.observe_cost(2, 1.35);
+        check(p.window(&below, 1) == 1, "no width preference during warmup");
+        p.observe_cost(2, 1.35);
+        for (int i = 0; i < 8; ++i) {
+            ordinary.observe_cost(2, 1.35);
+            fixed.observe_cost(2, 1.35);
+        }
+        check(ordinary.window(&below, 1) == 1 && fixed.window(&below, 1) == 1, "ordinary and untimed policies keep the best rate");
+        check(p.window(&below, 1) == 2 && p.may_verify(&below, 0, 1), "near tie keeps the second row and allows its draft");
+        check(p.window(&weak, 1) == 1 && !p.may_verify(&weak, 0, 1), "a clear loss still drops the second row");
+        // Lookup expects 1.75 tokens. It beats 1.69 by the 3% margin only at the unadjusted neural rate.
+        check(p.choose_window(&strong, 1, 1, 4).lookup, "lookup competes against the unadjusted rate");
+        p.observe_cost(1, 1.0);
+        check(p.window(&above, 1) == 1 && !p.may_verify(&above, 0, 1), "near tie keeps a single row and stops early");
+        p.observe_cost(1, 0.0);
+        check(p.window(&above, 1) == 2, "a round without a timing clears the preference");
+    }
     {   // may_verify: a draft it rules out is in no window of any later chances, and stopping there keeps the window
         std::mt19937 rng(11);
         std::uniform_real_distribution<float> u(0.0f, 1.0f);
@@ -218,57 +244,84 @@ int main() {
         }
         check(same, "untimed: the picks do not depend on the round times");
     }
-    {   // lookup_beats_single: strong long matches beat 1-token decode; rejected matches stop beating it
-        DraftPolicy p(8);
-        check(p.lookup_beats_single(7, 8) && p.lookup_rate(8) >= 0.85,
-              "lookup_beats_single: prior long match beats 1-token decode");
-        for (int i = 0; i < 40; ++i) p.observe(true, 8, 0, 8, cost(8));
-        check(p.lookup_rate(8) < 0.85 && !p.lookup_beats_single(7, 8),
-              "lookup_beats_single: rejected matches drop below 0.85 and stop beating 1-token decode");
+    {   // resident vs spilled prior: on-card placement flattens unmeasured row cost; spilled matches the CPU-spilled shape
+        DraftPolicy def(DraftPolicy::kMaxT), res(DraftPolicy::kMaxT, 0.03, true, 0.0);
+        DraftPolicy spilled(DraftPolicy::kMaxT, 0.03, true, 0.45);
+        bool exact = true;
+        for (int t = 1; t <= DraftPolicy::kMaxT; ++t) exact = exact && def.cost_ms(t) == spilled.cost_ms(t);
+        check(exact, "spill prior: spilled off-card share matches the CPU-spilled shape");
+        check(res.cost_ms(1) == def.cost_ms(1) && res.cost_ms(8) < spilled.cost_ms(8),
+              "spill prior: on-card placement has a flatter unmeasured row cost than spilled");
+        const float block[4] = {0.78f, 0.50f, 0.81f, 0.97f};
+        check(res.window(block, 4) > spilled.window(block, 4),
+              "spill prior: non-monotonic block drafts take a wider window when resident");
+        const int learned = run(res, 0.6f, 0.6f, 300, ds_cost);
+        check(learned <= 3, "spill prior: measured round times still govern once observed");
     }
-    {   // position-group and regime separation: pos>=2 high acceptance does not inflate pos=0; stochastic regime does not pollute greedy
-        DraftPolicy p(8);
-        const float ch[5] = {0.92f, 0.92f, 0.92f, 0.92f, 0.92f};
-        for (int i = 0; i < 60; ++i) {
-            p.observe_window(ch, 5, (i % 2 == 0) ? 0 : 4, ds_cost(5));
+    {
+        // observe_cost calibrates window cost ratios without altering drafter confidence bins.
+        DraftPolicy p(16, 0.03, true, 0.0), cold(16, 0.03, true, 0.0);
+        const double q0 = p.chance_rate(0.05f);
+        cold.observe_cost(1, 12.0);
+        p.observe_cost(1, 12.0);
+        for (int i = 0; i < 24; ++i) {
+            p.observe_cost(1, 12.0);
+            p.observe_cost(3, 12.4);
+            p.observe_cost(8, 13.1);
         }
-        check(p.chance_rate(0.92f, 2) > p.chance_rate(0.92f, 0) + 0.15,
-              "position groups: pos>=2 streak learns higher rate than pos=0");
-        p.set_regime(2);
-        for (int i = 0; i < 40; ++i) p.observe_window(ch, 3, 0, ds_cost(3));
-        const double r_stoch = p.chance_rate(0.92f, 0);
-        p.set_regime(0);
-        const double r_greedy = p.chance_rate(0.92f, 0);
-        check(r_greedy > r_stoch + 0.25, "regimes: stochastic rejections do not pollute greedy regime");
+        check(p.cost_ms(8) / p.cost_ms(1) < cold.cost_ms(8) / cold.cost_ms(1) &&
+                  p.cost_ms(8) < p.cost_ms(1) * 1.25,
+              "observe_cost: learns flat resident cost curve across early windows");
+        check(p.chance_rate(0.05f) == q0, "observe_cost: leaves drafter confidence bins untouched");
     }
-    {   // DFlash 2 verify+draft curve (T=1 ~8.2ms -> T=8 ~15.4ms): unmeasured T=1 stays calibrated and non-greedy prose picks T>=2
-        auto df2_cost = [](int t) {
-            static constexpr double c[9] = {0.0, 8.23, 9.45, 10.47, 11.38, 12.58, 13.52, 14.30, 15.35};
-            return c[t];
+    {
+        // rounds of a loop: plain 7 ms; drafted rounds commit `tok` tokens in `dms` ms (from round `cheap` on, `dms2`)
+        const auto loop = [](DraftPolicy& p, int rounds, double tok, double dms, int cheap, double dms2, int& drafted) {
+            bool before = false;
+            drafted = 0;
+            for (int i = 0; i < rounds; ++i) {
+                const bool now = p.draft_next();
+                const double ms = (i >= cheap ? dms2 : dms) * (now ? 1.0 : 0.0) + (now ? 0.0 : 7.0);
+                p.observe_round(before, now, before ? 3 : 1, before && now ? (int) tok : 1, ms);
+                if (now && i >= rounds / 2) ++drafted;
+                before = now;
+            }
         };
-        DraftPolicy p(8);
-        p.set_regime(0);
-        const float struct_ch[7] = {0.97f, 0.97f, 0.97f, 0.97f, 0.97f, 0.97f, 0.97f};
-        for (int i = 0; i < 100; ++i) {
-            const int t = p.window(struct_ch, 7);
-            p.observe_window(struct_ch, t, t - 1, df2_cost(t));
+        DraftPolicy good(5);
+        int d = 0;
+        loop(good, 400, 2.0, 9.0, 1 << 30, 0.0, d);   // 0.22 tokens/ms against 0.14
+        check(d > 190, "drafting that pays: drafts nearly every round");
+        DraftPolicy bad(5);
+        loop(bad, 800, 1.2, 9.5, 1 << 30, 0.0, d);    // 0.126 tokens/ms against 0.143
+        check(d < 60, "drafting that loses: paused for most rounds");
+        check(bad.plain_rate() > bad.drafting_rate(), "drafting that loses: measured below plain rounds");
+        DraftPolicy turn(5);
+        loop(turn, 2000, 1.2, 9.5, 400, 5.0, d);      // drafting gets cheap: 0.24 tokens/ms
+        check(d > 900, "drafting that turns cheap: drafts again");
+        DraftPolicy fixed(5, 0.03, false);
+        loop(fixed, 100, 1.0, 50.0, 1 << 30, 0.0, d);
+        check(d == 50, "untimed: always drafts");
+    }
+    {
+        DraftPolicy full(DraftPolicy::kMaxT);
+        DraftPolicy mixed(DraftPolicy::kMaxT, 0.03, true, 0.2);
+        bool mono_full = true, mono_mixed = true;
+        for (int t = 1; t <= DraftPolicy::kMaxT; ++t) {
+            const double cf = full.cost_ms(t), cm = mixed.cost_ms(t);
+            mono_full = mono_full && std::isfinite(cf) && cf > 0.0 && (t == 1 || cf > full.cost_ms(t - 1));
+            mono_mixed = mono_mixed && std::isfinite(cm) && cm > 0.0 && (t == 1 || cm > mixed.cost_ms(t - 1));
         }
-        p.set_regime(1);
-        const float prose_ch[7] = {0.62f, 0.48f, 0.42f, 0.36f, 0.32f, 0.28f, 0.25f};
-        std::mt19937 rng(42);
-        std::uniform_real_distribution<float> u(0.0f, 1.0f);
-        const float true_q[7] = {0.48f, 0.36f, 0.30f, 0.25f, 0.22f, 0.20f, 0.18f};
-        int t1_count = 0, ge2_count = 0;
-        for (int i = 0; i < 150; ++i) {
-            const int t = p.window(prose_ch, 7);
-            if (t == 1) ++t1_count;
-            else ++ge2_count;
-            int a = 0;
-            while (a < t - 1 && u(rng) < true_q[a]) ++a;
-            p.observe_window(prose_ch, t, a, df2_cost(t));
-        }
-        check(p.cost_ms(1) > 7.5 && p.cost_ms(1) < 9.2, "dflash2: unmeasured T=1 cost stays close to 8.2ms");
-        check(ge2_count > 130 && t1_count < 15, "dflash2: non-greedy medium-temp prose keeps speculative windows T>=2");
+        check(mono_full && mono_mixed, "kShape covers 1..kMaxT with finite strictly increasing costs");
+        const float zero[20] = {};
+        check(full.window(zero, 20) == 1, "zero-acceptance drafts do not pick t >= 17");
+        const double cost = full.cost_ms(DraftPolicy::kMaxT);
+        full.observe(true, 64, 63, 0, 100.0);
+        check(full.cost_ms(DraftPolicy::kMaxT) == cost, "a wider series leaves the calibrated costs alone");
+        full.observe_cost(17, 40.0);
+        bool finite_after = true;
+        for (int t = 1; t <= DraftPolicy::kMaxT; ++t)
+            finite_after = finite_after && std::isfinite(full.cost_ms(t)) && full.cost_ms(t) > 0.0;
+        check(finite_after, "observe_cost(17, 40.0) keeps every cost finite and positive");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

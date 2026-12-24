@@ -29,6 +29,11 @@ using cudaDeviceAttr = hipDeviceAttribute_t;
 using cudaFuncAttribute = hipFuncAttribute;
 using cudaStreamCaptureStatus = hipStreamCaptureStatus;
 using cudaFunction_t = hipFunction_t;
+using cudaDriverEntryPointQueryResult = hipDriverEntryPointQueryResult;
+#define cudaDriverEntryPointSuccess hipDriverEntryPointSuccess
+#define cudaDriverEntryPointSymbolNotFound hipDriverEntryPointSymbolNotFound
+#define cudaDriverEntryPointVersionNotSufficient hipDriverEntryPointVersionNotSufficent
+
 
 // Error codes
 #define cudaSuccess hipSuccess
@@ -37,6 +42,11 @@ using cudaFunction_t = hipFunction_t;
 #define cudaErrorInvalidValue hipErrorInvalidValue
 #define cudaErrorMemoryAllocation hipErrorMemoryAllocation
 #define cudaErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled
+#define cudaErrorNotSupported hipErrorNotSupported
+#define cudaErrorStreamCaptureUnsupported hipErrorStreamCaptureUnsupported
+#define cudaErrorStreamCaptureInvalidated hipErrorStreamCaptureInvalidated
+#define cudaErrorStreamCaptureImplicit hipErrorStreamCaptureImplicit
+#define cudaErrorInvalidResourceHandle hipErrorInvalidResourceHandle
 
 // Memcpy kinds
 #define cudaMemcpyHostToDevice hipMemcpyHostToDevice
@@ -68,6 +78,7 @@ using cudaFunction_t = hipFunction_t;
 #define cudaDevAttrMaxSharedMemoryPerBlockOptin hipDeviceAttributeSharedMemPerBlockOptin
 #define cudaDevAttrWarpSize hipDeviceAttributeWarpSize
 #define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
+#define cudaDevAttrUnifiedAddressing hipDeviceAttributeUnifiedAddressing
 
 #ifndef __grid_constant__
 #define __grid_constant__
@@ -96,6 +107,7 @@ using cudaFunction_t = hipFunction_t;
 #define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
 #define cudaDeviceCanAccessPeer hipDeviceCanAccessPeer
 #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
+#define cudaDeviceDisablePeerAccess hipDeviceDisablePeerAccess
 #define cudaDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
 #define cudaDeviceSynchronize hipDeviceSynchronize
 #define cudaStreamCreate hipStreamCreate
@@ -146,9 +158,23 @@ inline cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* numBlocks,
 #define cudaRuntimeGetVersion hipRuntimeGetVersion
 #define cudaGetLastError hipGetLastError
 #define cudaGetErrorString hipGetErrorString
+#ifndef cudaEnableDefault
+#define cudaEnableDefault hipEnableDefault
+#endif
+inline cudaError_t cudaGetDriverEntryPoint(const char* symbol, void** fn, unsigned long long flags,
+                                           cudaDriverEntryPointQueryResult* status = nullptr) {
+    return hipGetDriverEntryPoint(symbol, fn, flags, status);
+}
+inline cudaError_t cudaGetDriverEntryPointByVersion(const char* symbol, void** fn, int /*cudaVersion*/,
+                                                    unsigned long long flags,
+                                                    cudaDriverEntryPointQueryResult* status = nullptr) {
+    return hipGetDriverEntryPoint(symbol, fn, flags, status);
+}
+
 
 // The explicit-argument launch form (no <<<>>>): HIP keeps the same runtime entry point.
 #define cudaMemcpy2DAsync hipMemcpy2DAsync
+#define cudaMemcpy2D hipMemcpy2D
 #define cudaMemcpy3DAsync hipMemcpy3DAsync
 #define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
 #define cudaGraphInstantiateFlagUseNodePriority hipGraphInstantiateFlagUseNodePriority
@@ -312,4 +338,47 @@ __device__ __forceinline__ unsigned long long _basalt_match_any_sync(MaskT mask,
 #define __all_sync _basalt_all_sync
 #define __any_sync _basalt_any_sync
 #define __match_any_sync _basalt_match_any_sync
+template <typename MaskT, typename T>
+__device__ __forceinline__ T _basalt_reduce_add_sync(MaskT mask, T v) { return ::__reduce_add_sync(static_cast<unsigned long long>(mask), v); }
+template <typename MaskT, typename T>
+__device__ __forceinline__ T _basalt_reduce_and_sync(MaskT mask, T v) { return ::__reduce_and_sync(static_cast<unsigned long long>(mask), v); }
+template <typename MaskT, typename T>
+__device__ __forceinline__ T _basalt_reduce_or_sync(MaskT mask, T v) { return ::__reduce_or_sync(static_cast<unsigned long long>(mask), v); }
+template <typename MaskT, typename T>
+__device__ __forceinline__ T _basalt_reduce_xor_sync(MaskT mask, T v) { return ::__reduce_xor_sync(static_cast<unsigned long long>(mask), v); }
+template <typename MaskT, typename T>
+__device__ __forceinline__ T _basalt_reduce_max_sync(MaskT mask, T v) { return ::__reduce_max_sync(static_cast<unsigned long long>(mask), v); }
+template <typename MaskT, typename T>
+__device__ __forceinline__ T _basalt_reduce_min_sync(MaskT mask, T v) { return ::__reduce_min_sync(static_cast<unsigned long long>(mask), v); }
+#define __reduce_add_sync _basalt_reduce_add_sync
+#define __reduce_and_sync _basalt_reduce_and_sync
+#define __reduce_or_sync _basalt_reduce_or_sync
+#define __reduce_xor_sync _basalt_reduce_xor_sync
+#define __reduce_max_sync _basalt_reduce_max_sync
+#define __reduce_min_sync _basalt_reduce_min_sync
+
+#endif
+
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+
+#if defined(__HIPCC__) || defined(__HIP_DEVICE_COMPILE__)
+
+#define cudaDevAttrL2CacheSize hipDeviceAttributeL2CacheSize
+using cudaLaunchAttribute = hipLaunchAttribute;
+using cudaLaunchConfig_t = hipLaunchConfig_t;
+#ifndef cudaLaunchAttributeProgrammaticStreamSerialization
+#define cudaLaunchAttributeProgrammaticStreamSerialization hipLaunchAttributeProgrammaticStreamSerialization
+#endif
+#ifndef cudaLaunchAttributeClusterDimension
+#define cudaLaunchAttributeClusterDimension hipLaunchAttributeClusterDimension
+#endif
+template <typename F, typename... Args>
+inline cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t* cfg, F func, Args... args) {
+    return hipLaunchKernelEx(cfg, reinterpret_cast<const void*>(func), args...);
+}
+__device__ __forceinline__ unsigned int __vcmpeq4(unsigned int a, unsigned int b) { return ~__vcmpne4(a, b); }
+template <typename T> __device__ __forceinline__ void __stwt(T* p, T v) { *p = v; }
+template <typename T> __device__ __forceinline__ T __stwt_load(const T* p) { return *p; }
+
 #endif

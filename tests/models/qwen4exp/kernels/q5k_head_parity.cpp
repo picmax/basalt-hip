@@ -58,6 +58,12 @@ int main(int argc, char** argv) {
     ck(cudaStreamCreate(&s), "stream");
     k::native_quantize_q8_1(x, xq, n_in, MT, s);
     int fail = 0;
+    // The 2-bit copy is built for 2560 only, while the plain head takes any 256-multiple: a 2048 head once took the
+    // copy and its packing overran the rows.
+    if (!k::q5k_proxy_supported(2560) || k::q5k_proxy_supported(2048) || !k::q5k_head_supported(2048, 1)) {
+        std::printf("proxy width gate wrong\n");
+        fail = 1;
+    }
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);
@@ -102,13 +108,15 @@ int main(int argc, char** argv) {
         ck(cudaMalloc(&d_id, 64), "id"); ck(cudaMalloc(&d_p, 64), "p"); ck(cudaMalloc(&r_id, 64), "rid"); ck(cudaMalloc(&r_p, 64), "rp");
         double max_rel = 0;
         int id_bad = 0, logit_bad = 0;
-        const int n_rows[] = {rows, 106299, 40525, 1000};
+        // Alternate a single arrival and a full grid without clearing the counter.
+        const int n_rows[] = {1, rows, 106299, 40525, 1000};
         for (int rr : n_rows) {
             if (rr > rows) continue;
             for (int col = 0; col < MT; ++col) {
                 const void* xc = (const char*) xq + (size_t) col * k::native_q8_1_bytes(n_in, 1);
                 k::native_mmvq(13, w, xc, y0, n_in, rr, 1, s);
                 if (!k::sample_greedy_top_prob(y0, 1, rr, nullptr, r_id, r_p, s)) { std::printf("no reference top-prob\n"); break; }
+                ck(cudaMemsetAsync(d_id, 0xff, sizeof(int), s), "poison top id");
                 if (!k::q5k_head_top1(w, xc, y1, n_in, rr, nullptr, d_id, d_p, scratch, s)) { std::printf("top1 refused\n"); fail = 1; break; }
                 ck(cudaStreamSynchronize(s), "sync");
                 int a_id, b_id;

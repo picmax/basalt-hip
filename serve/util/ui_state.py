@@ -12,6 +12,7 @@ class UIState:
         self.clients = threading.BoundedSemaphore(8)
         self.version = 0
         self.frame = None
+        self.edit_frame = None                          # the same for a client that may edit the config: with config_restart
         self.worker = None
 
     def start(self):
@@ -25,7 +26,9 @@ class UIState:
         with router.cv:
             key = [id(router.current), tuple((id(t), t.state) for t in router.queue),
                    None if not router.swap else (id(router.swap["svc"]), router.swap["phase"])]
-        for svc in router.services:
+        if router.registry is not None:                  # the start-up checks' progress is part of the picture
+            key.append(tuple(slot.state for slot in router.registry.slots) + (router.registry.done,))
+        for svc in list(router.services):
             with svc.status_lock:
                 states = [svc.status] + [st for st, _ in svc.live_reqs.values()]
                 key.append((svc.loading, svc.requests_done, tuple(svc.waiting),
@@ -40,10 +43,13 @@ class UIState:
             try:
                 key = self._key()
                 if key != previous or time.monotonic() >= deadline:
-                    data = self.router.metrics(self.router.shown(), include_slots=True)
-                    frame = b"event: state\ndata: " + json.dumps(data, ensure_ascii=False).encode() + b"\n\n"
+                    data = self.router.metrics(self.router.shown(), include_slots=True, combined=True) if self.router.services \
+                        else self.router.starting_frame()
+                    pack = lambda d: b"event: state\ndata: " + json.dumps(d, ensure_ascii=False).encode() + b"\n\n"
+                    frame, config = pack(data), getattr(getattr(self.router, "shared", None), "config_text", None)
+                    edit_frame = pack({**data, "config_restart": True}) if config is not None and config.pending() else frame
                     with self.cv:
-                        self.frame = frame
+                        self.frame, self.edit_frame = frame, edit_frame
                         self.version += 1
                         self.cv.notify_all()
                     previous, deadline = key, time.monotonic() + 1
@@ -64,7 +70,8 @@ class UIState:
             worker.join(timeout=5)
 
 
-def stream_state(handler, state):
+def stream_state(handler, state, edits: bool = False):
+    """`edits`: this client may change the config file, and hears that it waits for a restart."""
     if not state.clients.acquire(blocking=False):
         handler._json(503, {"error": {"message": "Too many UI streams (maximum 8)"}})
         return
@@ -82,7 +89,7 @@ def stream_state(handler, state):
                 state.cv.wait_for(lambda: state.stop.is_set() or state.version != version, timeout=10)
                 if state.stop.is_set():
                     break
-                frame = state.frame if version != state.version else None
+                frame = (state.edit_frame if edits else state.frame) if version != state.version else None
                 version = state.version
             handler.wfile.write(frame or b": heartbeat\n\n")
             handler.wfile.flush()

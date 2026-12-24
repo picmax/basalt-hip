@@ -14,22 +14,15 @@
 
 namespace basalt::program::grammar {
 
-struct JsonMember;
+struct Member;
 
 struct JsonValue {
     enum class Type { Null, Bool, Number, String, Array, Object };
     Type type = Type::Null;
     bool b = false;
-    std::string s;                        ///< String text, or the Number's source text
-    std::vector<JsonValue> items;         ///< Array
-    std::vector<JsonMember> members;      ///< Object, in source order
-
-    JsonValue();
-    JsonValue(const JsonValue&);
-    JsonValue(JsonValue&&) noexcept;
-    JsonValue& operator=(const JsonValue&);
-    JsonValue& operator=(JsonValue&&) noexcept;
-    ~JsonValue();
+    std::string s;                                          ///< String text, or the Number's source text
+    std::vector<JsonValue> items;                           ///< Array
+    std::vector<Member> members;                            ///< Object, in source order
 
     bool is(Type t) const { return type == t; }
     const JsonValue* get(const std::string& key) const;
@@ -39,6 +32,17 @@ struct JsonValue {
     /// A number written without a fraction or an exponent.
     bool is_integer() const {
         return type == Type::Number && s.find_first_of(".eE") == std::string::npos;
+    }
+    /// Strict 64-bit signed integer parse: checks errno == 0 and full string consumption.
+    bool parse_int64(int64_t& out) const {
+        if (!is_integer() || s.empty()) return false;
+        if (s[0] != '-' && (s[0] < '0' || s[0] > '9')) return false;
+        errno = 0;
+        char* end = nullptr;
+        const long long v = std::strtoll(s.c_str(), &end, 10);
+        if (errno != 0 || end != s.c_str() + s.size()) return false;
+        out = (int64_t) v;
+        return true;
     }
     int64_t as_int() const { return (int64_t) std::strtoll(s.c_str(), nullptr, 10); }
     double as_double() const { return std::strtod(s.c_str(), nullptr); }
@@ -126,19 +130,14 @@ struct JsonValue {
     }
 };
 
-struct JsonMember {
+// One object member. A named aggregate, not std::pair<std::string, JsonValue>: libstdc++'s constrained
+// pair default constructor evaluates __is_implicitly_default_constructible<JsonValue> (so JsonValue{}
+// and its destructor, which destroys this very vector) while pair is still being defined, a cycle clang
+// rejects. An aggregate has no constrained constructor to evaluate.
+struct Member {
     std::string first;
     JsonValue second;
-    JsonMember() = default;
-    JsonMember(std::string k, JsonValue v) : first(std::move(k)), second(std::move(v)) {}
 };
-
-inline JsonValue::JsonValue() = default;
-inline JsonValue::JsonValue(const JsonValue&) = default;
-inline JsonValue::JsonValue(JsonValue&&) noexcept = default;
-inline JsonValue& JsonValue::operator=(const JsonValue&) = default;
-inline JsonValue& JsonValue::operator=(JsonValue&&) noexcept = default;
-inline JsonValue::~JsonValue() = default;
 
 inline const JsonValue* JsonValue::get(const std::string& key) const {
     for (const auto& m : members) if (m.first == key) return &m.second;

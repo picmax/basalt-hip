@@ -42,6 +42,12 @@ class ConvLine(unittest.TestCase):
     def test_a_word_that_is_not_a_number_is_skipped(self):
         self.assertEqual(conversation_facts("CONV parked=2 bytes=x"), {"parked": 2})
 
+    def test_the_retained_and_lost_figures_come_under_their_own_names(self):
+        """`bytes` charges the tier for the K/V it retains for the next turn; `dropped` is the part of `evictions`
+        the tier lost rather than handed to the disk tier. The panel needs them apart to explain an empty tier."""
+        self.assertEqual(conversation_facts("CONV parked=0 bytes=322122547 retained=322122547 evictions=8 dropped=3 refused=0"),
+                         {"parked": 0, "bytes": 322122547, "retained": 322122547, "evictions": 8, "dropped": 3, "refused": 0})
+
 
 FAKE = r'''
 import sys, time
@@ -101,6 +107,29 @@ class Lifetime(unittest.TestCase):
         engine.proc.stdin.write("PARK2\n")
         engine.proc.stdin.flush()
         self.wait(engine, {"parked": 5, "bytes": 12000000000, "evictions": 1, "restored": 187342, "restored_ms": 912.3})
+
+    def test_restore_totals_accumulate_without_double_counting_parks(self):
+        engine = self.start(log=True)
+        self.assertIsNone(engine.conversation_totals)
+        self.park(engine)
+        self.wait(engine, {"parked": 6, "bytes": 13314398618, "evictions": 3})
+        self.assertIsNone(engine.conversation_totals)
+        engine.proc.stdin.write("PARK2\n")
+        engine.proc.stdin.flush()
+        self.wait(engine, {"parked": 5, "bytes": 12000000000, "evictions": 1, "restored": 187342, "restored_ms": 912.3})
+        # A subsequent park must NOT double-count the previous restore
+        self.park(engine)
+        self.wait(engine, {"parked": 6, "bytes": 13314398618, "evictions": 3, "restored": 187342, "restored_ms": 912.3})
+        self.assertEqual(engine.conversation_totals, {"restores": 1, "restored_tokens": 187342, "restored_ms": 912.3})
+        # A second restore accumulates on top
+        engine.proc.stdin.write("PARK2\n")
+        engine.proc.stdin.flush()
+        self.wait(engine, {"parked": 5, "bytes": 12000000000, "evictions": 1, "restored": 187342, "restored_ms": 912.3})
+        self.assertEqual(engine.conversation_totals["restores"], 2)
+        self.assertEqual(engine.conversation_totals["restored_tokens"], 187342 * 2)
+        self.assertAlmostEqual(engine.conversation_totals["restored_ms"], 912.3 * 2)
+        engine.unload()
+        self.assertIsNone(engine.conversation_totals)
 
     def test_a_conv_line_is_not_a_reply_line_and_stays_out_of_the_log(self):
         engine = self.start(log=True)
