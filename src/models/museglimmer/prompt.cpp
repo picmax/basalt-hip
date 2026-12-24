@@ -294,13 +294,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
 #if defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__)
     if (!main_bits_) {
-        wg::Call c;
-        c.fmt = wg::Format::Nvfp4;
-        c.K = w.K;
-        c.m[0] = {w.w, w.rows, w.scale, y, ld};
-        c.n = 1;
-        wg::Workspace ws{};
-        wg::gemm(c, act, rows, ws, st);
+        fp4d::product_bf16act(w.w, w.scale, w.rows, w.K, static_cast<const uint16_t*>(act), rows, y, ld, st);
         return;
     }
 #endif

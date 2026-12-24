@@ -232,7 +232,14 @@ __global__ void __launch_bounds__(512) product_kernel(ProdArgs<MODE> p) {
     constexpr int kMT = BM / 16;
     __shared__ __align__(16) uint16_t sA[BM][BK];
     __shared__ __align__(16) uint16_t sW[SWIGLU ? 2 : 1][BN][BK];
+    __shared__ uint16_t sE4[256];
+    __shared__ uint32_t sE2[256];
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (tid < 256) {
+        sE4[tid] = e4m3_half_bits((uint32_t) tid);
+        sE2[tid] = e2m1_byte_h2((uint32_t) tid);
+    }
+    __syncthreads();
     const int wg = warp >> 2, wn = warp & 3, l16 = lane & 15, hi_l = lane >> 4;
     const int bn0 = (int) blockIdx.y * BN, m0 = (int) blockIdx.x * BM;
     const int K = (int) p.K;
@@ -262,12 +269,12 @@ __global__ void __launch_bounds__(512) product_kernel(ProdArgs<MODE> p) {
             if (t < p.tokens) {
                 const uint32_t cw = *reinterpret_cast<const uint32_t*>(acodes + (size_t) t * (size_t) (p.K / 2) + kk / 2);
                 const uint8_t sb = ascales[act_scale_off(t, kk / 16, K)];
-                const __half sh = __ushort_as_half(e4m3_half_bits(sb));
+                const __half sh = __ushort_as_half(sE4[sb]);
                 const __half2 sc2 = __halves2half2(sh, sh);
                 uint32_t hw[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    uint32_t pk = e2m1_byte_h2((cw >> (8 * j)) & 0xffu);
+                    uint32_t pk = sE2[(cw >> (8 * j)) & 0xffu];
                     __half2 hv = *reinterpret_cast<const __half2*>(&pk);
                     hv = __hmul2(hv, sc2);
                     hw[j] = *reinterpret_cast<const uint32_t*>(&hv);
@@ -284,12 +291,12 @@ __global__ void __launch_bounds__(512) product_kernel(ProdArgs<MODE> p) {
             auto dec = [&](const uint8_t* wbase, const uint8_t* wsc, uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3) {
                 const uint32_t cw = *reinterpret_cast<const uint32_t*>(wbase + (size_t) wr * (size_t) (p.K / 2) + kk / 2);
                 const uint8_t sb = wsc[scale_index(wr, group, p.K)];
-                const __half sh = __ushort_as_half(e4m3_half_bits(sb));
+                const __half sh = __ushort_as_half(sE4[sb]);
                 const __half2 sc2 = __halves2half2(sh, sh);
                 uint32_t hw[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    uint32_t pk = e2m1_byte_h2((cw >> (8 * j)) & 0xffu);
+                    uint32_t pk = sE2[(cw >> (8 * j)) & 0xffu];
                     __half2 hv = *reinterpret_cast<const __half2*>(&pk);
                     hv = __hmul2(hv, sc2);
                     hw[j] = *reinterpret_cast<const uint32_t*>(&hv);
@@ -389,6 +396,99 @@ __global__ void __launch_bounds__(512) product_kernel(ProdArgs<MODE> p) {
         }
     }
     }
+}
+
+// NVFP4 weights against packed BF16 rows ([tokens][K]) for the block drafter's prompt products: the same
+// 256-token / 64-row tiles and L2 weight reuse as the A4 product, with BF16 activations converted in staging.
+__global__ void __launch_bounds__(512) product_bf16act_kernel(const uint8_t* __restrict__ w,
+                                                               const uint16_t* __restrict__ act,
+                                                               const float* __restrict__ w_scale, int rows,
+                                                               int K, int tokens, float* __restrict__ y, int ld) {
+    constexpr int BN = 64, BM = 256, BK = 64;
+    __shared__ __align__(16) uint16_t sA[BM][BK];
+    __shared__ __align__(16) uint16_t sW[BN][BK];
+    __shared__ uint16_t sE4[256];
+    __shared__ uint32_t sE2[256];
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (tid < 256) {
+        sE4[tid] = e4m3_half_bits((uint32_t) tid);
+        sE2[tid] = e2m1_byte_h2((uint32_t) tid);
+    }
+    __syncthreads();
+    const int wg = warp >> 2, wn = warp & 3, l16 = lane & 15, hi_l = lane >> 4;
+    const int bn0 = (int) blockIdx.y * BN, m0 = (int) blockIdx.x * BM;
+    using f16x8 = _Float16 __attribute__((ext_vector_type(8)));
+    using f32x8 = float __attribute__((ext_vector_type(8)));
+    f32x8 cG[4];
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt) cG[mt] = {};
+    const uint8_t* wsc = w + (size_t) rows * (size_t) (K / 2);
+    for (int k0 = 0; k0 < K; k0 += BK) {
+#pragma unroll
+        for (int ai = 0; ai < 4; ++ai) {
+            const int idx = tid + ai * 512;
+            const int tok = idx >> 3, ch = idx & 7;
+            const int t = m0 + tok;
+            const int kk = k0 + ch * 8;
+            uint4 q = make_uint4(0, 0, 0, 0);
+            if (t < tokens) {
+                const uint4 raw = *reinterpret_cast<const uint4*>(act + (size_t) t * (size_t) K + (size_t) kk);
+                const uint32_t qw[4] = {raw.x, raw.y, raw.z, raw.w};
+                uint32_t hw[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const __half2 hv = __floats2half2_rn(__uint_as_float((uint32_t) (qw[j] & 0xffffu) << 16),
+                                                         __uint_as_float((uint32_t) (qw[j] >> 16) << 16));
+                    hw[j] = *reinterpret_cast<const uint32_t*>(&hv);
+                }
+                q = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+            }
+            if (tok < BM) *reinterpret_cast<uint4*>(&sA[tok][swz8(tok, ch)]) = q;
+        }
+        {
+            const int row = tid >> 3, ch = tid & 7;
+            const int wr = bn0 + row;
+            const int kk = k0 + ch * 8;
+            const int group = kk / 16;
+            const uint32_t cw = *reinterpret_cast<const uint32_t*>(w + (size_t) wr * (size_t) (K / 2) + kk / 2);
+            const uint8_t sb = wsc[scale_index(wr, group, K)];
+            const __half sh = __ushort_as_half(sE4[sb]);
+            const __half2 sc2 = __halves2half2(sh, sh);
+            uint32_t hw[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t pk = sE2[(cw >> (8 * j)) & 0xffu];
+                __half2 hv = *reinterpret_cast<const __half2*>(&pk);
+                hv = __hmul2(hv, sc2);
+                hw[j] = *reinterpret_cast<const uint32_t*>(&hv);
+            }
+            *reinterpret_cast<uint4*>(&sW[row][swz8(row, ch)]) = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+        }
+        __syncthreads();
+        const int rowW = wn * 16 + l16;
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int chunk = ks * 2 + hi_l;
+            const f16x8 bvec = *reinterpret_cast<const f16x8*>(&sW[rowW][swz8(rowW, chunk)]);
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt) {
+                const int rowA = (wg * 4 + mt) * 16 + l16;
+                const f16x8 avec = *reinterpret_cast<const f16x8*>(&sA[rowA][swz8(rowA, chunk)]);
+                cG[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvec, cG[mt]);
+            }
+        }
+        __syncthreads();
+    }
+    const int wrow = bn0 + wn * 16 + l16;
+    if (wrow >= rows) return;
+    const float ws = *w_scale;
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt)
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const int t = m0 + (wg * 4 + mt) * 16 + hi_l * 8 + q;
+            if (t < tokens) y[(size_t) t * (size_t) ld + (size_t) wrow] = cG[mt][q] * ws;
+        }
 }
 
 // separate ADD flag via MODE 6 for plain add float
@@ -527,4 +627,12 @@ void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s
     launch_prod(p, stream);
 }
 
+
+void product_bf16act(const void* w, const float* w_scale, int64_t rows, int64_t K, const uint16_t* act, int64_t tokens,
+                     float* y, int64_t ld, void* stream) {
+    if (tokens <= 0) return;
+    const dim3 grid((unsigned) ((tokens + 255) / 256), (unsigned) (rows / 64));
+    product_bf16act_kernel<<<grid, 512, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(w), act, w_scale,
+                                                                   (int) rows, (int) K, (int) tokens, y, (int) ld);
+}
 }  // namespace basalt::prefill::fp4_dense

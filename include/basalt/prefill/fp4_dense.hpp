@@ -74,4 +74,8 @@ void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s
                             int64_t K, const void* act, const float* gs, int64_t tokens, const float* input_scale, void* out,
                             float* out_gs, void* stream);
 
+/// HIP: NVFP4 planes weights times packed BF16 rows ([tokens][K]), tensor scale applied to sums (drafter prompt).
+void product_bf16act(const void* w, const float* w_scale, int64_t rows, int64_t K, const uint16_t* act, int64_t tokens,
+                     float* y, int64_t ld, void* stream);
+
 }  // namespace basalt::prefill::fp4_dense
