@@ -65,11 +65,9 @@ __device__ __forceinline__ float e4m3_f(uint32_t b) {
     return __half2float(__ushort_as_half(e4m3_half_bits(b)));
 }
 __device__ __forceinline__ uint32_t e2m1_byte_h2(uint32_t byte) {
-    // magnitudes 0,0.5,1,1.5,2,3,4,6 as positive half bits
-    static const uint16_t tab[8] = {0x0000, 0x3800, 0x3c00, 0x3e00, 0x4000, 0x4200, 0x4400, 0x4600};
-    const uint32_t lo = tab[byte & 7u] | ((byte & 8u) << 12);
-    const uint32_t hi = tab[(byte >> 4) & 7u] | ((byte & 0x80u) << 8);
-    return lo | (hi << 16);
+    const uint32_t sel = 0x040C040Cu ^ ((byte & 7u) << 8) ^ ((byte & 0x70u) << 20);
+    const uint32_t g = __builtin_amdgcn_perm(0x3E3C3800u, 0x46444240u, sel);
+    return g | ((byte & 8u) << 12) | ((byte & 0x80u) << 24);
 }
 __device__ __forceinline__ int e2m1_enc(float x) {
     float a = fabsf(x);
@@ -228,15 +226,15 @@ struct ProdArgs {
 };
 
 template <int MODE>
-__global__ void __launch_bounds__(256) product_kernel(ProdArgs<MODE> p) {
+__global__ void __launch_bounds__(512) product_kernel(ProdArgs<MODE> p) {
     constexpr bool SWIGLU = (MODE >= 3 && MODE <= 5);
-    constexpr int BN = 64, BM = 128, BK = 64;
+    constexpr int BN = 64, BM = 256, BK = 64;
     constexpr int kMT = BM / 16;
     __shared__ __align__(16) uint16_t sA[BM][BK];
     __shared__ __align__(16) uint16_t sW[SWIGLU ? 2 : 1][BN][BK];
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int wg = warp >> 2, wn = warp & 3, l16 = lane & 15, hi_l = lane >> 4;
-    const int bn0 = (int) blockIdx.x * BN, m0 = (int) blockIdx.y * BM;
+    const int bn0 = (int) blockIdx.y * BN, m0 = (int) blockIdx.x * BM;
     const int K = (int) p.K;
     const int rows = p.rows;
     const uint8_t* w0 = (const uint8_t*) p.w0;
@@ -256,7 +254,7 @@ __global__ void __launch_bounds__(256) product_kernel(ProdArgs<MODE> p) {
     for (int k0 = 0; k0 < K; k0 += BK) {
 #pragma unroll
         for (int ai = 0; ai < 4; ++ai) {
-            const int idx = tid + ai * 256;
+            const int idx = tid + ai * 512;
             const int tok = idx >> 3, ch = idx & 7;
             const int t = m0 + tok;
             const int kk = k0 + ch * 8;
@@ -278,10 +276,8 @@ __global__ void __launch_bounds__(256) product_kernel(ProdArgs<MODE> p) {
             }
             if (tok < BM) *reinterpret_cast<uint4*>(&sA[tok][swz8(tok, ch)]) = q;
         }
-#pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            const int idx = tid + 256 * k;
-            const int row = idx >> 3, ch = idx & 7;
+        {
+            const int row = tid >> 3, ch = tid & 7;
             const int wr = bn0 + row;
             const int kk = k0 + ch * 8;
             const int group = kk / 16;
@@ -386,7 +382,7 @@ __global__ void __launch_bounds__(256) product_kernel(ProdArgs<MODE> p) {
                     if (l16 == 0) {
                         const int group = wrow / 16;
                         p.q_scales[act_scale_off(t, group, rows)] = sb;
-                        if (blockIdx.x == 0 && wn == 0) p.q_gs[t] = gq;
+                        if (blockIdx.y == 0 && wn == 0) p.q_gs[t] = gq;
                     }
                 }
             }
@@ -398,8 +394,8 @@ __global__ void __launch_bounds__(256) product_kernel(ProdArgs<MODE> p) {
 // separate ADD flag via MODE 6 for plain add float
 template <int MODE>
 void launch_prod(ProdArgs<MODE>& p, void* stream) {
-    const dim3 grid((unsigned) (p.rows / 64), (unsigned) ((p.tokens + 127) / 128));
-    product_kernel<MODE><<<grid, 256, 0, (cudaStream_t) stream>>>(p);
+    const dim3 grid((unsigned) ((p.tokens + 255) / 256), (unsigned) (p.rows / 64));
+    product_kernel<MODE><<<grid, 512, 0, (cudaStream_t) stream>>>(p);
 }
 
 }  // namespace
@@ -477,9 +473,9 @@ void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const
         ProdArgs<6> p{};
         p.w0 = w; p.ws0 = w_scale; p.act = act; p.gs = gs; p.K = K; p.rows = (int) rows; p.tokens = (int) tokens;
         p.ld = (int) ld; p.dst_f = dst;
-        const dim3 grid((unsigned) (rows / 64), (unsigned) ((tokens + 127) / 128));
+        const dim3 grid((unsigned) ((tokens + 255) / 256), (unsigned) (rows / 64));
         // handled by MODE 6 below
-        product_kernel<6><<<grid, 256, 0, (cudaStream_t) stream>>>(p);
+        product_kernel<6><<<grid, 512, 0, (cudaStream_t) stream>>>(p);
     } else {
         ProdArgs<0> p{};
         p.w0 = w; p.ws0 = w_scale; p.act = act; p.gs = gs; p.K = K; p.rows = (int) rows; p.tokens = (int) tokens;
