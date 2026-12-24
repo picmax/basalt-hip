@@ -801,10 +801,201 @@ void plan_device(int) {}
 void workspace_need(const Call&, std::size_t& partial_floats, std::size_t& tickets) { partial_floats = tickets = 0; }
 int k_chunk(Format) { return 1; }
 
+
+#if defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__)
+// ---- native gfx1201 WMMA wgemm: BM=64 tokens x BN=64 weight rows x BK=64, bf16 activations, F16 tensor-core operands ----
+using wm_f16x8 = _Float16 __attribute__((ext_vector_type(8)));
+using wm_f32x8 = float __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ int wm_swz8(int row, int chunk) { return (chunk ^ (row & 7)) << 3; }
+
+struct WmArgs {
+    wgemm::Call c;
+    const uint16_t* act;
+    int T;
+    int mi;      // single-matrix target index
+    int rows;    // rows of the matrix (or of m[0] for SwiGLU)
+};
+
+__device__ __forceinline__ uint4 wm_pack8(const float v[8]) {
+    uint32_t w[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const __half2 h = __floats2half2_rn(v[2 * j], v[2 * j + 1]);
+        w[j] = *reinterpret_cast<const uint32_t*>(&h);
+    }
+    return make_uint4(w[0], w[1], w[2], w[3]);
+}
+
+template <int FMT>
+__device__ __forceinline__ void wm_stage_w(uint16_t* dst, const wgemm::Matrix& m, int64_t K, int bn0, int k0, int tid) {
+    for (int idx = tid; idx < 512; idx += 256) {
+        const int row = idx >> 3, ch = idx & 7;
+        const int wr = bn0 + row;
+        const int64_t kk = (int64_t) k0 + (int64_t) ch * 8;
+        float v[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        if (wr < m.rows && kk < K) {
+            if (FMT == 0) {   // Bf16 [rows][K]
+                const uint16_t* w = reinterpret_cast<const uint16_t*>(m.w);
+                for (int i = 0; i < 8; ++i)
+                    if (kk + i < K) v[i] = f32_from_bf16(w[(size_t) wr * (size_t) K + (size_t) kk + (size_t) i]);
+            } else if (FMT == 2) {   // NVFP4 planes
+                const uint8_t* codes = m.w;
+                const uint8_t* scales = m.w + nvfp4p::scale_offset(m.rows, K);
+                const int64_t g = kk >> 4;
+                const float sc = e4m3_f(scales[nvfp4p::scale_index(wr, g, K)]);
+                for (int i = 0; i < 8; ++i) {
+                    if (kk + i >= K) break;
+                    const uint8_t byte = codes[(size_t) wr * (size_t) (K / 2) + (size_t) ((kk + i) >> 1)];
+                    const uint32_t c = (((kk + i) & 1) ? (uint32_t) (byte >> 4) : (uint32_t) (byte & 0xf));
+                    v[i] = e2m1_f(c) * sc;
+                }
+            } else if (FMT == 1) {   // Q8 planes: int8 codes then fp16 scales per 32
+                const int8_t* codes = reinterpret_cast<const int8_t*>(m.w);
+                const uint8_t* sc = m.scales ? m.scales : m.w + (size_t) m.rows * (size_t) K;
+                const int64_t b = kk >> 5;
+                const uint16_t bits = (uint16_t) sc[(size_t) (wr * (K / 32) + b) * 2] |
+                                      (uint16_t) ((uint16_t) sc[(size_t) (wr * (K / 32) + b) * 2 + 1] << 8);
+                const __half h = *reinterpret_cast<const __half*>(&bits);
+                const float sv = __half2float(h);
+                for (int i = 0; i < 8; ++i)
+                    if (kk + i < K) v[i] = (float) codes[(size_t) wr * (size_t) K + (size_t) kk + (size_t) i] * sv;
+            } else {   // F8: E4M3 codes
+                const uint8_t* codes = static_cast<const uint8_t*>(m.w);
+                for (int i = 0; i < 8; ++i)
+                    if (kk + i < K) v[i] = e4m3_f(codes[(size_t) wr * (size_t) K + (size_t) kk + (size_t) i]);
+            }
+        }
+        const uint4 packed = wm_pack8(v);
+        *reinterpret_cast<uint4*>(&dst[(size_t) row * 64 + (size_t) wm_swz8(row, ch)]) = packed;
+    }
+}
+
+__device__ __forceinline__ float wm_row_scale(const wgemm::Matrix& m, int r) {
+    return m.row_scales ? m.row_scales[r] : (m.scale ? *m.scale : 1.f);
+}
+
+template <int FMT, int EPI>
+__global__ void __launch_bounds__(256) wgemm_wmma_kernel(WmArgs a) {
+    constexpr int BM = 64, BN = 64, BK = 64;
+    __shared__ __align__(16) uint16_t sA[BM][BK];
+    __shared__ __align__(16) uint16_t sW[2][BN][BK];
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wm = warp >> 2, wn = warp & 3;
+    const int l16 = lane & 15, hi_l = lane >> 4;
+    const int bn0 = (int) blockIdx.x * BN, m0 = (int) blockIdx.y * BM;
+    const int rows = a.rows;
+    const int64_t K = a.c.K;
+    const wgemm::Matrix& m0m = a.c.m[a.mi];
+    wm_f32x8 cG[2], cU[2];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) { cG[mt] = {}; cU[mt] = {}; }
+
+    for (int64_t k0 = 0; k0 < K; k0 += BK) {
+        // activations: bf16 [T][K] -> f16 swizzled shared
+        for (int idx = tid; idx < 512; idx += 256) {
+            const int tok = idx >> 3, ch = idx & 7;
+            const int t = m0 + tok;
+            const int64_t kk = k0 + (int64_t) ch * 8;
+            float v[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            if (t < a.T && kk < K) {
+                const uint16_t* ar = a.act + (size_t) t * (size_t) K + (size_t) kk;
+                for (int i = 0; i < 8; ++i)
+                    if (kk + i < K) v[i] = f32_from_bf16(ar[i]);
+            }
+            const uint4 packed = wm_pack8(v);
+            *reinterpret_cast<uint4*>(&sA[tok][wm_swz8(tok, ch)]) = packed;
+        }
+        wm_stage_w<FMT>(&sW[0][0][0], EPI == 1 ? a.c.m[0] : a.c.m[a.mi], K, bn0, (int) k0, tid);
+        if (EPI == 1) wm_stage_w<FMT>(&sW[1][0][0], a.c.m[1], K, bn0, (int) k0, tid);
+        __syncthreads();
+        const int rowW = wn * 16 + l16;
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int chunk = ks * 2 + hi_l;
+            const wm_f16x8 bvec = *reinterpret_cast<const wm_f16x8*>(&sW[0][rowW][wm_swz8(rowW, chunk)]);
+            wm_f16x8 bvec1;
+            if (EPI == 1) bvec1 = *reinterpret_cast<const wm_f16x8*>(&sW[1][rowW][wm_swz8(rowW, chunk)]);
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const int rowA = wm * 32 + mt * 16 + l16;
+                const wm_f16x8 avec = *reinterpret_cast<const wm_f16x8*>(&sA[rowA][wm_swz8(rowA, chunk)]);
+                cG[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvec, cG[mt]);
+                if (EPI == 1) cU[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvec1, cU[mt]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int wrow = bn0 + wn * 16 + l16;
+    if (wrow >= rows) return;
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        const int tok0 = m0 + wm * 32 + mt * 16 + hi_l * 8;
+        for (int q = 0; q < 8; ++q) {
+            const int tok = tok0 + q;
+            if (tok >= a.T) continue;
+            if (EPI == 1) {
+                const wgemm::Matrix& mg = a.c.m[0];
+                const wgemm::Matrix& mu = a.c.m[1];
+                if (wrow >= mg.rows || wrow >= mu.rows) continue;
+                const float g = cG[mt][q] * wm_row_scale(mg, wrow);
+                const float u = cU[mt][q] * wm_row_scale(mu, wrow);
+                const float h = silu_f(g) * u;
+                if (mg.y) mg.y[(size_t) tok * (size_t) mg.ld_y + (size_t) wrow] = h;
+                if (a.c.act_out) static_cast<uint16_t*>(a.c.act_out)[(size_t) tok * (size_t) rows + (size_t) wrow] = bf16_from_f32(h);
+            } else {
+                const wgemm::Matrix& m = m0m;
+                const float s = wm_row_scale(m, wrow);
+                const float val = cG[mt][q] * s;
+                if (EPI == 2) {   // Add
+                    if (m.y) m.y[(size_t) tok * (size_t) m.ld_y + (size_t) wrow] += val;
+                } else if (EPI == 3) {   // AddBf16
+                    if (m.y16) m.y16[(size_t) tok * (size_t) m.ld_y + (size_t) wrow] =
+                        bf16_from_f32(f32_from_bf16(m.y16[(size_t) tok * (size_t) m.ld_y + (size_t) wrow]) + val);
+                } else {   // Store
+                    if (m.y) m.y[(size_t) tok * (size_t) m.ld_y + (size_t) wrow] = val;
+                    else if (m.y16) m.y16[(size_t) tok * (size_t) m.ld_y + (size_t) wrow] = bf16_from_f32(val);
+                }
+            }
+        }
+    }
+}
+
+template <int FMT>
+void wm_launch_fmt(const WmArgs& a, cudaStream_t st) {
+    const int rows = a.rows;
+    const dim3 grd((unsigned) ((rows + 63) / 64), (unsigned) ((a.T + 63) / 64));
+    switch (a.c.epi) {
+        case wgemm::Epilogue::Store: wgemm_wmma_kernel<FMT, 0><<<grd, 256, 0, st>>>(a); break;
+        case wgemm::Epilogue::SwiGLU: wgemm_wmma_kernel<FMT, 1><<<grd, 256, 0, st>>>(a); break;
+        case wgemm::Epilogue::Add: wgemm_wmma_kernel<FMT, 2><<<grd, 256, 0, st>>>(a); break;
+        case wgemm::Epilogue::AddBf16: wgemm_wmma_kernel<FMT, 3><<<grd, 256, 0, st>>>(a); break;
+    }
+}
+#endif
+
 void gemm(const Call& c, const void* act, int T, const Workspace&, void* stream) {
     if (T <= 0) return;
-    HipWgemmArgs a{c, static_cast<const uint16_t*>(act), T};
-    const unsigned g = (unsigned) ((c.m[0].rows + 7) / 8);
+#if defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__)
+    static const bool scalar = std::getenv("BASALT_WGEMM_SCALAR") != nullptr;
+    if (!scalar) {
+        const int nmat = c.epi == Epilogue::SwiGLU ? 1 : (c.n > 0 ? c.n : 1);
+        const int fmt = c.fmt == Format::Bf16 ? 0 : c.fmt == Format::Q8 ? 1 : c.fmt == Format::Nvfp4 ? 2 : 3;
+        for (int mi = 0; mi < nmat; ++mi) {
+            const Matrix& m = c.m[mi];
+            if (c.epi != Epilogue::SwiGLU && !m.y && !m.y16) continue;
+            WmArgs a{c, static_cast<const uint16_t*>(act), T, mi, (int) m.rows};
+            const cudaStream_t st = (cudaStream_t) stream;
+            if (fmt == 0) wm_launch_fmt<0>(a, st);
+            else if (fmt == 1) wm_launch_fmt<1>(a, st);
+            else if (fmt == 2) wm_launch_fmt<2>(a, st);
+            else wm_launch_fmt<3>(a, st);
+        }
+        ck("wgemm::gemm");
+        return;
+    }
+#endif
+    HipWgemmArgs a{c, static_cast<const uint16_t*>(act), T};    const unsigned g = (unsigned) ((c.m[0].rows + 7) / 8);
     if (c.fmt == Format::Bf16) {
         wgemm_warp_kernel<0><<<g, 256, 0, (cudaStream_t) stream>>>(a);
     } else if (c.fmt == Format::Q8) {
