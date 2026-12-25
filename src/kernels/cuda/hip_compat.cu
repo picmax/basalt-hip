@@ -1745,15 +1745,8 @@ __global__ void __launch_bounds__(128) wgemm_nv_streamk_reg_kernel(WmArgs a, int
                                                                    int* __restrict__ tickets) {
     constexpr int BN = 64, BK = 64;
     __shared__ __align__(16) uint16_t sA[2][16][64];
-    __shared__ uint16_t sE4[256];
-    __shared__ uint32_t sE2[256];
     __shared__ int sdone;
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    for (int i = tid; i < 256; i += 128) {
-        sE4[i] = wm_e4m3_half_bits((uint32_t) i);
-        sE2[i] = wm_e2m1_byte_h2((uint32_t) i);
-    }
-    __syncthreads();
     const int l16 = lane & 15, hi_l = lane >> 4;
     const int K = (int) a.c.K;
     const int k64 = K / 64;
@@ -1817,7 +1810,7 @@ __global__ void __launch_bounds__(128) wgemm_nv_streamk_reg_kernel(WmArgs a, int
             const uint32_t cws[4] = {cw0, cw1, cw2, cw3};
 #pragma unroll
             for (int ks = 0; ks < 4; ++ks) {
-                const wm_f16x8 bvec = wm_nv_reg_decode(cws[ks], (scword >> (8 * ks)) & 0xffu, sE4, sE2);
+                const wm_f16x8 bvec = wm_nv_reg_decode(cws[ks], (scword >> (8 * ks)) & 0xffu, nullptr, nullptr);
                 const int chunkk = ks * 2 + hi_l;
                 const wm_f16x8 avec = *reinterpret_cast<const wm_f16x8*>(&sA[buf][l16][wm_swz8(l16, chunkk)]);
                 cG = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvec, cG);
@@ -1894,14 +1887,7 @@ template <int EPI>
 __global__ void __launch_bounds__(128) wgemm_nv_reg_kernel(WmArgs a) {
     constexpr int BN = 64, BK = 64;
     __shared__ __align__(16) uint16_t sA[2][16][64];
-    __shared__ uint16_t sE4[256];
-    __shared__ uint32_t sE2[256];
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    for (int i = tid; i < 256; i += 128) {
-        sE4[i] = wm_e4m3_half_bits((uint32_t) i);
-        sE2[i] = wm_e2m1_byte_h2((uint32_t) i);
-    }
-    __syncthreads();
     const int l16 = lane & 15, hi_l = lane >> 4;
     const int K = (int) a.c.K;
     const int k64 = K / 64;
@@ -1965,13 +1951,13 @@ __global__ void __launch_bounds__(128) wgemm_nv_reg_kernel(WmArgs a) {
             const uint32_t cwG = hi_l ? g1 : g0;
             const int chunkk = ks * 2 + hi_l;
             const wm_f16x8 avec = *reinterpret_cast<const wm_f16x8*>(&sA[buf][l16][wm_swz8(l16, chunkk)]);
-            const wm_f16x8 bvecG = wm_nv_reg_decode(cwG, (scwordG >> (8 * ks)) & 0xffu, sE4, sE2);
+            const wm_f16x8 bvecG = wm_nv_reg_decode(cwG, (scwordG >> (8 * ks)) & 0xffu, nullptr, nullptr);
             cG = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvecG, cG);
             if constexpr (EPI == 1) {
                 const uint32_t u0 = __shfl_sync(0xffffffffu, (ks & 1) ? rawU.z : rawU.x, src);
                 const uint32_t u1 = __shfl_sync(0xffffffffu, (ks & 1) ? rawU.w : rawU.y, src);
                 const uint32_t cwU = hi_l ? u1 : u0;
-                const wm_f16x8 bvecU = wm_nv_reg_decode(cwU, (scwordU >> (8 * ks)) & 0xffu, sE4, sE2);
+                const wm_f16x8 bvecU = wm_nv_reg_decode(cwU, (scwordU >> (8 * ks)) & 0xffu, nullptr, nullptr);
                 cU = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvecU, cU);
             }
         }
@@ -2090,8 +2076,8 @@ __global__ void __launch_bounds__(64) wgemm_nv_reg2_store_kernel(WmArgs a) {
             const uint32_t b_1 = __shfl_sync(0xffffffffu, (ks & 1) ? raw1.w : raw1.y, src);
             const int chunkk = ks * 2 + hi_l;
             const wm_f16x8 avec = *reinterpret_cast<const wm_f16x8*>(&sA[buf][l16][wm_swz8(l16, chunkk)]);
-            const wm_f16x8 bv0 = wm_nv_reg_decode(hi_l ? a_1 : a_0, (sw0 >> (8 * ks)) & 0xffu, sE4, sE2);
-            const wm_f16x8 bv1 = wm_nv_reg_decode(hi_l ? b_1 : b_0, (sw1 >> (8 * ks)) & 0xffu, sE4, sE2);
+            const wm_f16x8 bv0 = wm_nv_reg_decode(hi_l ? a_1 : a_0, (sw0 >> (8 * ks)) & 0xffu, nullptr, nullptr);
+            const wm_f16x8 bv1 = wm_nv_reg_decode(hi_l ? b_1 : b_0, (sw1 >> (8 * ks)) & 0xffu, nullptr, nullptr);
             c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bv0, c0);
             c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bv1, c1);
         }
@@ -2137,15 +2123,8 @@ __global__ void __launch_bounds__(128, 4) wgemm_nv_streamk_reg2_kernel(WmArgs a,
                                                                     int* __restrict__ tickets) {
     constexpr int BN = 128, BK = 64;
     __shared__ __align__(16) uint16_t sA[2][16][64];
-    __shared__ uint16_t sE4[256];
-    __shared__ uint32_t sE2[256];
     __shared__ int sdone;
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    for (int i = tid; i < 256; i += 128) {
-        sE4[i] = wm_e4m3_half_bits((uint32_t) i);
-        sE2[i] = wm_e2m1_byte_h2((uint32_t) i);
-    }
-    __syncthreads();
     const int l16 = lane & 15, hi_l = lane >> 4;
     const int K = (int) a.c.K;
     const int k64 = K / 64;
@@ -2212,8 +2191,8 @@ __global__ void __launch_bounds__(128, 4) wgemm_nv_streamk_reg2_kernel(WmArgs a,
                 const uint32_t b_1 = __shfl_sync(0xffffffffu, (ks & 1) ? raw1.w : raw1.y, src);
                 const int chunkk = ks * 2 + hi_l;
                 const wm_f16x8 avec = *reinterpret_cast<const wm_f16x8*>(&sA[buf][l16][wm_swz8(l16, chunkk)]);
-                const wm_f16x8 bv0 = wm_nv_reg_decode(hi_l ? a_1 : a_0, (sw0 >> (8 * ks)) & 0xffu, sE4, sE2);
-                const wm_f16x8 bv1 = wm_nv_reg_decode(hi_l ? b_1 : b_0, (sw1 >> (8 * ks)) & 0xffu, sE4, sE2);
+                const wm_f16x8 bv0 = wm_nv_reg_decode(hi_l ? a_1 : a_0, (sw0 >> (8 * ks)) & 0xffu, nullptr, nullptr);
+                const wm_f16x8 bv1 = wm_nv_reg_decode(hi_l ? b_1 : b_0, (sw1 >> (8 * ks)) & 0xffu, nullptr, nullptr);
                 c0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bv0, c0);
                 c1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bv1, c1);
             }
