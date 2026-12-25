@@ -83,15 +83,8 @@ __device__ __forceinline__ int e2m1_enc(float x) {
     float a = fabsf(x);
     if (!(a == a)) a = 6.0f;
     if (a > 6.0f) a = 6.0f;
-    float vals[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
-    int best = 0;
-    float bd = fabsf(a - vals[0]);
-#pragma unroll
-    for (int i = 1; i < 8; ++i) {
-        const float d = fabsf(a - vals[i]);
-        if (d < bd || (d == bd && ((i & 1) == 0) && ((best & 1) == 1))) { bd = d; best = i; }
-    }
-    return best | (x < 0.f ? 8 : 0);
+    const int c = (a > 0.25f) + (a >= 0.75f) + (a > 1.25f) + (a >= 1.75f) + (a > 2.5f) + (a >= 3.5f) + (a > 5.0f);
+    return c | (x < 0.f ? 8 : 0);
 }
 __device__ __forceinline__ float bf16_f(uint16_t u) { return __uint_as_float((uint32_t) u << 16); }
 __device__ __forceinline__ uint16_t f32_bf16(float f) {
@@ -868,7 +861,7 @@ void launch_prod(ProdArgs<MODE>& p, void* stream) {
     const int prew = prew_env >= 0 ? (prew_env ? 1 : 0) : 0;
     p.prew = prew;
     static const int fp8_env = std::getenv("BASALT_FP8") ? std::atoi(std::getenv("BASALT_FP8")) : 1;
-    const dim3 grid((unsigned) ((p.tokens + 255) / 256), (unsigned) ((p.rows + 63) / 64));
+    const dim3 grid((unsigned) ((p.tokens + 255) / 256), (unsigned) (p.rows / 64));
     if (fp8_env) {
         if (!g_fp8_lut_ready) {
             init_fp8_lut_kernel<<<16, 256, 0, (cudaStream_t) stream>>>();
