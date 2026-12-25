@@ -165,6 +165,9 @@ void Session::clear_graphs() {
     graphs_.clear();
     direct_.clear();
     split_graphs_.clear();
+    draft_graph_ = core::CapturedGraph();
+    draft_graph_ok_ = false;
+    draft_graph_direct_ = false;
 }
 
 void Session::kv_trim(int64_t positions) {

@@ -303,6 +303,10 @@ private:
     std::shared_ptr<Shared> sh_;
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: tree, head rows, rows
+    core::CapturedGraph draft_graph_;                  // solo tree draft body (tree path, fixed pointers)
+    bool draft_graph_ok_ = false;
+    bool draft_graph_direct_ = false;
+    int64_t draft_graph_from_ = 0;
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
     std::map<uint64_t, std::vector<core::CapturedGraph>> split_graphs_;   // [split] by window shape, including the optional head
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)

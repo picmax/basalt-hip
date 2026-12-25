@@ -2277,6 +2277,76 @@ __global__ void __launch_bounds__(128, 4) wgemm_nv_streamk_reg2_kernel(WmArgs a,
     }
 }
 
+__device__ float g_bf16_part[262144];
+__global__ void __launch_bounds__(128) wgemm_bf16_splitk_kernel(WmArgs a, int splits) {
+    constexpr int BN = 64, BK = 64;
+    __shared__ __align__(16) uint16_t sA[16][BK];
+    __shared__ __align__(16) uint16_t sW[BN][BK];
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wn = warp & 3, l16 = lane & 15, hi_l = lane >> 4;
+    const int tile = (int) blockIdx.x, sp = (int) blockIdx.y;
+    const wgemm::Matrix& m = a.c.m[0];
+    const int K = (int) a.c.K, rows = (int) m.rows, bn0 = tile * BN;
+    if (bn0 >= rows) return;
+    const int stages = K / BK;
+    const int per = (stages + splits - 1) / splits;
+    const int s0 = sp * per, s1 = min(stages, s0 + per);
+    if (s0 >= s1) return;
+    const uint16_t* w = reinterpret_cast<const uint16_t*>(m.w);
+    using f32x8 = float __attribute__((ext_vector_type(8)));
+    f32x8 cG = {};
+    for (int st = s0; st < s1; ++st) {
+        const int k0 = st * BK;
+        {
+            const int tok = tid >> 3, ch = tid & 7;
+            uint4 q = make_uint4(0, 0, 0, 0);
+            if (tok < a.T) q = *reinterpret_cast<const uint4*>(a.act + (size_t) tok * (size_t) K + (size_t) (k0 + ch * 8));
+            *reinterpret_cast<uint4*>(&sA[tok][wm_swz8(tok, ch)]) =
+                make_uint4(wm_nv_reg_store_a2(q.x), wm_nv_reg_store_a2(q.y), wm_nv_reg_store_a2(q.z), wm_nv_reg_store_a2(q.w));
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int idx = tid + j * 128;
+            const int row = idx >> 3, ch = idx & 7, wr = bn0 + row;
+            uint4 q = make_uint4(0, 0, 0, 0);
+            if (wr < rows) q = *reinterpret_cast<const uint4*>(w + (size_t) wr * (size_t) K + (size_t) (k0 + ch * 8));
+            *reinterpret_cast<uint4*>(&sW[row][wm_swz8(row, ch)]) =
+                make_uint4(wm_nv_reg_store_a2(q.x), wm_nv_reg_store_a2(q.y), wm_nv_reg_store_a2(q.z), wm_nv_reg_store_a2(q.w));
+        }
+        __syncthreads();
+        const int rowW = wn * 16 + l16;
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int chunk = ks * 2 + hi_l;
+            const wm_f16x8 bvec = *reinterpret_cast<const wm_f16x8*>(&sW[rowW][wm_swz8(rowW, chunk)]);
+            const wm_f16x8 avec = *reinterpret_cast<const wm_f16x8*>(&sA[l16][wm_swz8(l16, chunk)]);
+            cG = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(avec, bvec, cG);
+        }
+        __syncthreads();
+    }
+    float* pbuf = g_bf16_part + ((size_t) tile * (size_t) splits + (size_t) sp) * 1024u;
+    const int rowNet = wn * 16 + l16;
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        const int tok = hi_l * 8 + q;
+        if (tok < a.T) pbuf[(size_t) tok * 64u + (size_t) rowNet] = cG[q];
+    }
+}
+__global__ void __launch_bounds__(128) wgemm_bf16_reduce_kernel(wgemm::Matrix m, int rows, int T, int splits) {
+    const int tile = (int) blockIdx.x, tid = (int) threadIdx.x, bn0 = tile * 64, total = T * 64;
+    for (int e = tid; e < total; e += 128) {
+        const int tok = e >> 6, row = e & 63, wr = bn0 + row;
+        if (wr >= rows) continue;
+        const float* p = g_bf16_part + (size_t) tile * (size_t) splits * 1024u + (size_t) tok * 64u + (size_t) row;
+        float sum = 0.f;
+        for (int sp = 0; sp < splits; ++sp) sum += p[(size_t) sp * 1024u];
+        const float sc = m.row_scales ? m.row_scales[wr] : (m.scale ? *m.scale : 1.f);
+        const float val = sum * sc;
+        if (m.y) m.y[(size_t) tok * (size_t) m.ld_y + (size_t) wr] = val;
+        else if (m.y16) m.y16[(size_t) tok * (size_t) m.ld_y + (size_t) wr] = bf16_from_f32(val);
+    }
+}
+
 template <int FMT, int EPI, int BM>
 void wm_launch_epi(const WmArgs& a, unsigned gx, unsigned nmat, cudaStream_t st) {
     const dim3 grd(gx, (unsigned) ((a.T + BM - 1) / BM), EPI == 1 ? 1u : nmat);
@@ -2331,6 +2401,23 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
         const int fmt = c.fmt == Format::Bf16 ? 0 : c.fmt == Format::Q8 ? 1 : c.fmt == Format::Nvfp4 ? 2 : 3;
         WmArgs a{c, static_cast<const uint16_t*>(act), T, 0, (int) c.m[0].rows};
         const cudaStream_t st = (cudaStream_t) stream;
+        if (fmt == 0 && T <= 16 && c.epi == Epilogue::Store && c.n <= 1 &&
+            c.m[0].rows % 64 == 0 && c.K % 64 == 0) {
+            const int tiles = (int) (c.m[0].rows / 64);
+            if (tiles > 0 && tiles < 64) {
+                int splits = (160 + tiles - 1) / tiles;
+                if (splits > 16) splits = 16;
+                const int stages = (int) (c.K / 64);
+                const int per = (stages + splits - 1) / splits;
+                const int ns = (stages + per - 1) / per;
+                if (ns > 1 && (size_t) tiles * (size_t) ns * 1024u <= 262144u) {
+                    wgemm_bf16_splitk_kernel<<<dim3((unsigned) tiles, (unsigned) ns), 128, 0, st>>>(a, ns);
+                    wgemm_bf16_reduce_kernel<<<dim3((unsigned) tiles), 128, 0, st>>>(c.m[0], (int) c.m[0].rows, T, ns);
+                    ck("wgemm::gemm_bf16_splitk");
+                    return;
+                }
+            }
+        }
         if (fmt == 2 && T > 16) {
             const int nmat = c.n > 0 ? c.n : 1;
             bool ok = c.K % 64 == 0;

@@ -85,16 +85,18 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             cudaMemcpyAsync(d.tok + r0[k], ds.tok_h, (size_t) B * 4, cudaMemcpyHostToDevice, s);
             cudaMemcpyAsync(ds.anchor, ds.tok_h, 4, cudaMemcpyHostToDevice, s);
             upload_positions(ds.pos_h, d.bpos + (size_t) r0[k] * 3, B, pos[i], s);
-            seg[k] = {ds.dk.data(), ds.dv.data(), pos[i], B, ds.cells, ds.from, nullptr};
+            seg[k] = {ds.dk.data(), ds.dv.data(), pos[i], B, ds.cells, ds.from,
+                      (count == 1 && tree) ? d.bpos + (size_t) r0[k] * 3 : nullptr};
         }
         const size_t end = a0 + (size_t) S;
         const int start = act[a0].row;
         const int limit = end == act.size() ? total : act[end].row;
         const int base = combine ? 0 : start;
         const int Rh = limit - base;
-        {
+        const bool solo_graph = (count == 1 && tree && act.size() == 1 && S == 1);
+        static const bool dprof = std::getenv("BASALT_DRAFT_PROF") != nullptr;
+        auto run_body = [&]() {
             bk::PdlScope pdl(true, true);
-            static const bool dprof = std::getenv("BASALT_DRAFT_PROF") != nullptr;
             auto dm = [](){ return (long long) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
             auto dmk = [&](long long& t0, const char* tag){ if (!dprof) return; cudaStreamSynchronize(s); long long n = dm(); basalt::log::info("basalt drprof", "%s %.2fms", tag, (n-t0)/1000.0); t0=n; };
             long long dt0 = dprof ? dm() : 0;
@@ -106,7 +108,6 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             DraftOps ops{w, g_, d.act, d.xn, sh.ws, s, d.act_h};
             spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
             dmk(dt0, "block_layers");
-            // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
             const float* rows = d.x + E;
             if (S > 1) {
                 for (int k = 0; k < S; ++k) {
@@ -119,20 +120,43 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             auto* packed = static_cast<uint16_t*>(combine ? d.dact : d.act);
             wg::norm_pack(rows, w.norm, dg.eps, E, limit - start, packed + (size_t) (start - base) * E, nullptr, s);
             dmk(dt0, "norm_pack");
-            if (combine && end < act.size()) continue;
+            if (combine && end < act.size()) return;
             const Mat& hm = m_.head();
             product(sh, hm, sh.hraw, hm.rows, Rh, packed, s);
             dmk(dt0, "head_product");
-            // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
-            // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
-            // the selector's walk weighs the logprobs' spread: the plain rows accept about a third more drafts); the
-            // logprobs read them in place, their first n_vocab of each row
             wg::Call cs;
             cs.fmt = wg::Format::Bf16;
             cs.K = E;
             cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
             wg::gemm(cs, packed, Rh, sh.ws, s);
             dmk(dt0, "selector_gemm");
+        };
+        if (solo_graph && !dprof) {
+            DraftState& d0 = *ss[act[0].slot]->ds_;
+            if (draft_graph_ok_ && draft_graph_from_ != d0.from) {
+                draft_graph_ = core::CapturedGraph();
+                draft_graph_ok_ = false;
+                draft_graph_direct_ = false;
+            }
+            if (!draft_graph_ok_) {
+                if (!draft_graph_direct_) {
+                    draft_graph_direct_ = true;
+                    run_body();
+                } else {
+                    std::string gerr;
+                    if (!draft_graph_.begin((void*) s, gerr)) return {model::Status::Error, "museglimmer: drafter graph begin: " + gerr};
+                    run_body();
+                    if (!draft_graph_.end((void*) s, gerr)) return {model::Status::Error, "museglimmer: drafter graph end: " + gerr};
+                    if (!draft_graph_.launch((void*) s, gerr)) return {model::Status::Error, "museglimmer: drafter graph launch: " + gerr};
+                    draft_graph_from_ = d0.from;
+                    draft_graph_ok_ = true;
+                }
+            } else {
+                std::string gerr;
+                if (!draft_graph_.launch((void*) s, gerr)) return {model::Status::Error, "museglimmer: drafter graph launch: " + gerr};
+            }
+        } else {
+            run_body();
         }
         for (size_t a = combine ? 0 : a0; a < end; ++a) {
             const Block& b = act[a];
