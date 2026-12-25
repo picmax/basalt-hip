@@ -284,6 +284,9 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
             cfg["spec"] = plan.get("spec")
             cfg["kv"] = plan.get("kv")                          # the model's --kv formats, if it takes the flag
             cfg["gpu_smi"] = [c.get("smi", -1) for c in plan.get("cards") or []]
+            names = [str(c.get("name") or "") for c in plan.get("cards") or []]
+            if names:
+                cfg["gpu_vendor"] = "amd" if any("AMD" in n or "Radeon" in n for n in names) else "nvidia"
             if "pool_plans" not in cfg:
                 cfg["args"] += ["--gpu", ",".join(str(i) for i in range(len(plan.get("cards") or [])))]
                 for flag, value in (("--gpu-mode", gpu_text(a.gpu_mode)), ("--gpu-share", gpu_text(a.gpu_share))):
@@ -487,6 +490,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.thinking_max_codeblocks = a.thinking_max_codeblocks
     svc.force_call_on_reopen = a.force_call_on_reopen
     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads
+    svc.gpu_vendor = cfg.get("gpu_vendor")
     svc.gpu_index = svc.gpu_indices[0]
     svc.vision_card = vision_card(cfg["vision"].get("mode")) if cfg.get("vision") else None   # a numbered sidecar's card
     svc.kv_formats = cfg.get("kv")

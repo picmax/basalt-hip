@@ -414,6 +414,16 @@ def gpu_reader(index=0):
     return nv
 
 
+def amd_gpu_reader(index=0):
+    """A card known to be served by the ROCm/HIP engine: read amdgpu/KFD sysfs before NVML.
+    On a mixed NVIDIA+AMD host NVML numbers its own GPU 0, which is not the card the engine runs on."""
+    if sys.platform.startswith("linux"):
+        amd = _AmdSysfs(index)
+        if amd.ok():
+            return amd
+    return _Nvml(index)
+
+
 def machine_cards(factory=gpu_reader) -> list[dict]:
     """Every card a `gpu` setting can name, in use or not, as {"index", "name", "gib"}: nvidia-smi's numbers, or the places in
     CUDA_VISIBLE_DEVICES when the server was started with it. [] when they are not known."""

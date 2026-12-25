@@ -678,9 +678,13 @@ class Router(RouterStatus):
         """One hardware sampler over the cards of every model; the speeds are the shown model's."""
         current = getattr(self.shared, "telemetry", None)
         if current is None or current.stopped():
-            from serve.util.telemetry import Telemetry
+            from serve.util.telemetry import Telemetry, amd_gpu_reader, gpu_reader
             cards = list(dict.fromkeys(i for svc in self.engines for i in (getattr(svc, "gpu_indices", None) or [0])))
-            sampler = Telemetry(extra=self.telemetry_extra, gpu_indices=cards, tick=lambda: note_peaks(self))
+            vendor = next((getattr(svc, "gpu_vendor", None) for svc in self.engines
+                           if getattr(svc, "gpu_vendor", None)), None)
+            factory = amd_gpu_reader if vendor == "amd" else gpu_reader
+            sampler = Telemetry(extra=self.telemetry_extra, gpu_indices=cards, gpu_factory=factory,
+                                tick=lambda: note_peaks(self))
             for svc in [*self.engines, self.shared]:
                 svc.telemetry = sampler
 
