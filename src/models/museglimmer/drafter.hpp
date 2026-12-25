@@ -146,7 +146,11 @@ struct DraftOps {
         kernels::dyn_conv2_bf16(x, dyn, ld_dyn(), base, abuf, R, g.n_embd, w.g.conv_group, s, segs);
         return abuf;
     }
-    static kernels::wgemm::Matrix mat(const Mat& m, float* y, int64_t ld) { return {m.w, m.rows, m.scale, y, ld}; }
+    static kernels::wgemm::Matrix mat(const Mat& m, float* y, int64_t ld) {
+        kernels::wgemm::Matrix r{m.w, m.rows, m.scale, y, ld};
+        r.tiled = m.tiled;
+        return r;
+    }
     void run(kernels::wgemm::Call& c, const void* a, int R) { kernels::wgemm::gemm(c, a, R, ws, s); }
     void prod(spec::dflash2::Kind k, int l, const void* a, float* y, int R) {
         const DraftLayer& L = w.layers[(size_t) l];

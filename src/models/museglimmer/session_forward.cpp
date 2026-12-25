@@ -121,6 +121,7 @@ void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int
     c.fmt = wg::Format::Nvfp4;
     c.K = m.K;
     c.m[0] = {m.w, m.rows, m.scale, y, ld_y};
+    c.m[0].tiled = m.tiled;
     c.n = 1;
     wg::gemm(c, act, rows, x.ws, st);
 }
@@ -360,6 +361,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             c.K = E;
             c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, g_.n_ff};
             c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, g_.n_ff};
+            c.m[0].tiled = w.gate.tiled;
+            c.m[1].tiled = w.up.tiled;
             c.n = 2;
             c.epi = wg::Epilogue::SwiGLU;
             c.act_out = x.act_h;

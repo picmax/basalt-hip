@@ -702,6 +702,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     core::LoadPlan layer_reads;
     if (!place_layers(layer_reads)) return fail(err);
     reads.append(layer_reads);
+    if (!pack_.mx8 && !pack_.has_stq) reads.after_reads([this](std::string& e) { return tile_weights(e); });
     size_t free_b = 0, total_b = 0;
     if (const cudaError_t mem_err = basalt::core::gpu_mem_info(&free_b, &total_b); mem_err != cudaSuccess) {
         (void) cudaGetLastError();
@@ -978,6 +979,46 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.cards.push_back(c);
     p.host.available = ask.host_available;
     if (kv_host_vmm) p.host.pinned += (uint64_t) n_sess * conv_host_bytes(g, want, kv);
+}
+
+bool MuseGlimmerModel::tile_weights(std::string& err) {
+    std::vector<Mat*> mats;
+    auto add = [&](Mat& m) { if (m.w && m.rows > 0 && m.K > 0) mats.push_back(&m); };
+    for (auto& l : layers_) { add(l.qgkv); add(l.o); add(l.gate); add(l.up); add(l.down); }
+    if (head_.w) add(head_);
+    if (draft_) {
+        for (int j = 0; j < kTaps; ++j) add(draft_->fc[j]);
+        for (auto& L : draft_->layers) { add(L.q); add(L.k); add(L.v); add(L.o); add(L.gate); add(L.up); add(L.down); }
+    }
+    if (mats.empty()) return true;
+    cudaSetDevice(device_);
+    size_t maxb = 0, totalb = 0;
+    for (Mat* m : mats) {
+        const size_t b = kernels::nvfp4p::bytes(m->rows, m->K);
+        if (b > maxb) maxb = b;
+        totalb += b;
+    }
+    void* tmp = nullptr;
+    if (cudaMalloc(&tmp, maxb) != cudaSuccess) {
+        cudaGetLastError();
+        err = "out of device memory to tile the decode weights";
+        return false;
+    }
+    bool ok = true;
+    for (Mat* m : mats) {
+        const size_t b = kernels::nvfp4p::bytes(m->rows, m->K);
+        if (cudaMemcpyAsync(tmp, m->w, b, cudaMemcpyDeviceToDevice, 0) != cudaSuccess) { ok = false; break; }
+        kernels::nvfp4p::tile_layout(tmp, const_cast<uint8_t*>(m->w), m->rows, m->K, nullptr);
+        if (cudaGetLastError() != cudaSuccess) { ok = false; break; }
+    }
+    if (ok && cudaStreamSynchronize(0) != cudaSuccess) ok = false;
+    if (!ok) err = "tiling the decode weights failed: " + std::string(cudaGetErrorString(cudaGetLastError()));
+    cudaFree(tmp);
+    if (!ok) return false;
+    for (Mat* m : mats) m->tiled = true;
+    basalt::log::info("basalt museglimmer", "decode weights tiled: %zu matrices, %.2f GiB linear 64x64 blocks",
+                      mats.size(), (double) totalb / (double) kGiB);
+    return true;
 }
 
 uint64_t drafter_card_bytes(const Pack& pack) {

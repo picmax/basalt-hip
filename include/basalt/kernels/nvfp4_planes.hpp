@@ -39,8 +39,21 @@ BASALT_NVFP4P_HD inline int64_t scale_index(int64_t row, int64_t group, int64_t 
     return ((row / 128) * (K / 64) + group / 4) * 512 + (row & 31) * 16 + ((row & 127) >> 5) * 4 + (group & 3);
 }
 
+// Decode-tiled NVFP4 layout: 64-row x 64-K blocks stored contiguously (2 KiB codes + 256 B scales),
+// so a decode tile's weight stage is one linear stream. Must agree with tile_layout() in nvfp4_planes.cu.
+BASALT_NVFP4P_HD inline std::size_t tiled_code_offset(int64_t row, int64_t byte_in_row, int64_t K) {
+    const int64_t kblk = byte_in_row >> 5, kb = byte_in_row & 31;
+    return (std::size_t) (((row / 64) * (K / 64) + kblk) * 2048 + (row % 64) * 32 + kb);
+}
+BASALT_NVFP4P_HD inline std::size_t tiled_scale_offset(int64_t row, int64_t group, int64_t K) {
+    return (std::size_t) (((row / 64) * (K / 64) + group / 4) * 256 + (row % 64) * 4 + (group & 3));
+}
+
 /// The planes of a matrix of ggml NVFP4 blocks (`blocks`, rows x K) into `planes` (distinct buffers, `bytes` each).
 void from_blocks(const void* blocks, int64_t rows, int64_t K, void* planes, void* stream);
+/// Tiles a canonical plane matrix into the decode-tiled layout (nvfp4p::tiled_code_offset/tiled_scale_offset):
+/// src is the canonical buffer, dst the tiled buffer (dst may equal neither src nor overlap); both bytes(rows,K).
+void tile_layout(const void* src, void* dst, int64_t rows, int64_t K, void* stream);
 /// A Q8_0 matrix (ggml's 34-byte blocks, rows x K) rounded to NVFP4 planes in `planes` (distinct, `bytes` long): a global
 /// scale gs = the matrix's largest |value| / (6 * 448) written to *scale (device FP32, the product's multiplier), per 16
 /// values the UE4M3 scale of their largest |value| / (6 gs), codes value / (scale gs) rounded to E2M1.  For a block
@@ -55,7 +68,7 @@ void from_f8(const void* codes, const float* row_scales, int64_t rows, int64_t K
 
 /// A plane matrix's values without its FP32 tensor scale (each code times its UE4M3 scale, exact in bf16) as bf16 rows
 /// out[rows][K]: a prompt chunk's transient operand for the BF16 tensor cores (the product applies the tensor scale).
-void to_bf16(const void* planes, int64_t rows, int64_t K, uint16_t* out, void* stream);
+void to_bf16(const void* planes, int64_t rows, int64_t K, uint16_t* out, void* stream, bool tiled = false);
 
 /// The ggml NVFP4 blocks of a plane matrix, for products that read blocks (distinct buffers, `bytes` each).
 void to_blocks(const void* planes, int64_t rows, int64_t K, void* blocks, void* stream);

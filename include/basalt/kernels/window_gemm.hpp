@@ -58,6 +58,7 @@ struct Matrix {
                                        // the codes of these rows)
     uint16_t* y16 = nullptr;           // AddBf16: the BF16 rows added into (y unused)
     const float* row_scales = nullptr; // F8: row r's scale row_scales[r] in place of `scale`
+    bool tiled = false;                // NVFP4: codes/scales in the decode-tiled layout (nvfp4p::tiled_*)
 };
 
 enum class Epilogue {

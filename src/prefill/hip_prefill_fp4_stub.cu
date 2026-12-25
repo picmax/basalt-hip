@@ -16,6 +16,15 @@
 
 using basalt::kernels::nvfp4p::scale_index;
 
+__device__ __forceinline__ size_t wcode_off(int row, int byte_k, int K, int tiled) {
+    if (!tiled) return (size_t) row * (size_t) (K / 2) + (size_t) byte_k;
+    return basalt::kernels::nvfp4p::tiled_code_offset(row, byte_k, K);
+}
+__device__ __forceinline__ uint8_t wscale_at(const uint8_t* sc, int row, int group, int K, int tiled) {
+    if (!tiled) return sc[scale_index(row, group, K)];
+    return sc[basalt::kernels::nvfp4p::tiled_scale_offset(row, group, K)];
+}
+
 namespace basalt::prefill::fp4 {
 namespace {
 [[noreturn]] void na() { throw std::runtime_error("basalt HIP: prefill::fp4 (NVFP4 prompt experts) is not implemented on gfx1201"); }
@@ -229,6 +238,7 @@ struct ProdArgs {
     const uint16_t* w0_h;
     const uint16_t* w1_h;
     int prew;
+    int tiled0, tiled1;
 };
 
 
@@ -264,7 +274,7 @@ __global__ void __launch_bounds__(512) predecode_act_kernel(const uint8_t* __res
 
 __global__ void __launch_bounds__(512) predecode_w_kernel(const uint8_t* __restrict__ w,
                                                            const uint8_t* __restrict__ wsc, int rows, int K,
-                                                           uint16_t* __restrict__ out) {
+                                                           uint16_t* __restrict__ out, int tiled) {
     const int chunks_per_row = K / 8;
     const int64_t total = (int64_t) rows * (int64_t) chunks_per_row;
     for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total;
@@ -272,8 +282,8 @@ __global__ void __launch_bounds__(512) predecode_w_kernel(const uint8_t* __restr
         const int wr = (int) (idx / chunks_per_row);
         const int ch = (int) (idx - (int64_t) wr * chunks_per_row);
         const int kk = ch * 8;
-        const uint32_t cw = *reinterpret_cast<const uint32_t*>(w + (size_t) wr * (size_t) (K / 2) + kk / 2);
-        const uint8_t sb = wsc[scale_index(wr, kk / 16, K)];
+        const uint32_t cw = *reinterpret_cast<const uint32_t*>(w + wcode_off(wr, kk / 2, K, tiled));
+        const uint8_t sb = wscale_at(wsc, wr, kk / 16, K, tiled);
         *reinterpret_cast<uint4*>(out + (size_t) wr * (size_t) K + kk) = dec_chunk_half(cw, sb);
     }
 }
@@ -360,11 +370,11 @@ __global__ void __launch_bounds__(512) product_kernel(ProdArgs<MODE> p) {
             for (int mat = 0; mat < (SWIGLU ? 2 : 1); ++mat)
                 r.wq[mat] = *reinterpret_cast<const uint4*>((mat ? p.w1_h : p.w0_h) + (size_t) wr * (size_t) K + kk);
         } else {
-            r.wc[0] = *reinterpret_cast<const uint32_t*>(w0 + (size_t) wr * (size_t) (p.K / 2) + kk / 2);
-            r.ws[0] = ws0c[scale_index(wr, kk / 16, p.K)];
+            r.wc[0] = *reinterpret_cast<const uint32_t*>(w0 + wcode_off(wr, kk / 2, (int) p.K, p.tiled0));
+            r.ws[0] = wscale_at(ws0c, wr, kk / 16, (int) p.K, p.tiled0);
             if constexpr (SWIGLU) {
-                r.wc[1] = *reinterpret_cast<const uint32_t*>(w1 + (size_t) wr * (size_t) (p.K / 2) + kk / 2);
-                r.ws[1] = ws1c[scale_index(wr, kk / 16, p.K)];
+                r.wc[1] = *reinterpret_cast<const uint32_t*>(w1 + wcode_off(wr, kk / 2, (int) p.K, p.tiled1));
+                r.ws[1] = wscale_at(ws1c, wr, kk / 16, (int) p.K, p.tiled1);
             }
         }
     };
@@ -542,7 +552,7 @@ static uint8_t* g_ws_w1_f8 = nullptr;
 static size_t g_ws_w0_f8_cap = 0, g_ws_w1_f8_cap = 0;
 __global__ void __launch_bounds__(512) predecode_w_f8_kernel(const uint8_t* __restrict__ w,
                                                                const uint8_t* __restrict__ wsc, int rows, int K,
-                                                               uint8_t* __restrict__ out) {
+                                                               uint8_t* __restrict__ out, int tiled) {
     const int chunks_per_row = K / 8;
     const int64_t total = (int64_t) rows * (int64_t) chunks_per_row;
     for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total;
@@ -550,8 +560,8 @@ __global__ void __launch_bounds__(512) predecode_w_f8_kernel(const uint8_t* __re
         const int wr = (int) (idx / chunks_per_row);
         const int ch = (int) (idx - (int64_t) wr * chunks_per_row);
         const int kk = ch * 8;
-        const uint32_t cw = *reinterpret_cast<const uint32_t*>(w + (size_t) wr * (size_t) (K / 2) + kk / 2);
-        const uint8_t sb = wsc[scale_index(wr, kk / 16, K)];
+        const uint32_t cw = *reinterpret_cast<const uint32_t*>(w + wcode_off(wr, kk / 2, K, tiled));
+        const uint8_t sb = wscale_at(wsc, wr, kk / 16, K, tiled);
         const uint4 hv = dec_chunk_half(cw, sb);
         uint32_t lo, hi;
         h8_to_f8x8(hv, lo, hi);
@@ -616,8 +626,8 @@ __global__ void __launch_bounds__(512) product_f8_kernel(ProdArgs<MODE> p) {
             const int kk = k0 + chw * 8;
             const uint8_t* wbase = mat ? w1 : w0;
             const uint8_t* wsc = mat ? ws1c : ws0c;
-            r.wc[cq] = *reinterpret_cast<const uint32_t*>(wbase + (size_t) wr * (size_t) (K / 2) + kk / 2);
-            r.ws[cq] = wsc[scale_index(wr, kk / 16, K)];
+            r.wc[cq] = *reinterpret_cast<const uint32_t*>(wbase + wcode_off(wr, kk / 2, K, mat ? p.tiled1 : p.tiled0));
+            r.ws[cq] = wscale_at(wsc, wr, kk / 16, K, mat ? p.tiled1 : p.tiled0);
         }
     };
     auto store_raw = [&](const RawF8& r) {
@@ -751,7 +761,7 @@ __global__ void __launch_bounds__(512) product_f8_kernel(ProdArgs<MODE> p) {
 __global__ void __launch_bounds__(512) product_bf16act_kernel(const uint8_t* __restrict__ w,
                                                                const uint16_t* __restrict__ act,
                                                                const float* __restrict__ w_scale, int rows,
-                                                               int K, int tokens, float* __restrict__ y, int ld) {
+                                                               int K, int tokens, float* __restrict__ y, int ld, int tiled) {
     constexpr int BN = 64, BM = 256, BK = 64;
     __shared__ __align__(16) uint16_t sA[BM][BK];
     __shared__ __align__(16) uint16_t sW[BN][BK];
@@ -798,8 +808,8 @@ __global__ void __launch_bounds__(512) product_bf16act_kernel(const uint8_t* __r
             const int wr = bn0 + row;
             const int kk = k0 + ch * 8;
             const int group = kk / 16;
-            const uint32_t cw = *reinterpret_cast<const uint32_t*>(w + (size_t) wr * (size_t) (K / 2) + kk / 2);
-            const uint8_t sb = wsc[scale_index(wr, group, K)];
+            const uint32_t cw = *reinterpret_cast<const uint32_t*>(w + wcode_off(wr, kk / 2, K, tiled));
+            const uint8_t sb = wscale_at(wsc, wr, group, K, tiled);
             const __half sh = __ushort_as_half(sE4[sb]);
             const __half2 sc2 = __halves2half2(sh, sh);
             uint32_t hw[4];
@@ -872,13 +882,15 @@ void launch_prod(ProdArgs<MODE>& p, void* stream) {
             const unsigned wblocks = (unsigned) std::min<int64_t>(65535, (wtot + 511) / 512);
             predecode_w_f8_kernel<<<wblocks, 512, 0, (cudaStream_t) stream>>>(
                 static_cast<const uint8_t*>(p.w0),
-                static_cast<const uint8_t*>(p.w0) + (size_t) p.rows * (size_t) (p.K / 2), p.rows, (int) p.K, g_ws_w0_f8);
+                static_cast<const uint8_t*>(p.w0) + (size_t) p.rows * (size_t) (p.K / 2), p.rows, (int) p.K, g_ws_w0_f8,
+                p.tiled0);
             p.w0_h = reinterpret_cast<const uint16_t*>(g_ws_w0_f8);
             if constexpr (SWIGLU) {
                 ensure_ws_u8(g_ws_w1_f8, g_ws_w1_f8_cap, wneed, "fp8 weights up");
                 predecode_w_f8_kernel<<<wblocks, 512, 0, (cudaStream_t) stream>>>(
                     static_cast<const uint8_t*>(p.w1),
-                    static_cast<const uint8_t*>(p.w1) + (size_t) p.rows * (size_t) (p.K / 2), p.rows, (int) p.K, g_ws_w1_f8);
+                    static_cast<const uint8_t*>(p.w1) + (size_t) p.rows * (size_t) (p.K / 2), p.rows, (int) p.K, g_ws_w1_f8,
+                    p.tiled1);
                 p.w1_h = reinterpret_cast<const uint16_t*>(g_ws_w1_f8);
             }
         } else {
@@ -905,13 +917,15 @@ void launch_prod(ProdArgs<MODE>& p, void* stream) {
         const unsigned wblocks = (unsigned) std::min<int64_t>(65535, (wtot + 511) / 512);
         predecode_w_kernel<<<wblocks, 512, 0, (cudaStream_t) stream>>>(
             static_cast<const uint8_t*>(p.w0),
-            static_cast<const uint8_t*>(p.w0) + (size_t) p.rows * (size_t) (p.K / 2), p.rows, (int) p.K, g_ws_w0);
+            static_cast<const uint8_t*>(p.w0) + (size_t) p.rows * (size_t) (p.K / 2), p.rows, (int) p.K, g_ws_w0,
+            p.tiled0);
         p.w0_h = g_ws_w0;
         if constexpr (SWIGLU) {
             ensure_ws(g_ws_w1, g_ws_w1_cap, wneed, "weights up");
             predecode_w_kernel<<<wblocks, 512, 0, (cudaStream_t) stream>>>(
                 static_cast<const uint8_t*>(p.w1),
-                static_cast<const uint8_t*>(p.w1) + (size_t) p.rows * (size_t) (p.K / 2), p.rows, (int) p.K, g_ws_w1);
+                static_cast<const uint8_t*>(p.w1) + (size_t) p.rows * (size_t) (p.K / 2), p.rows, (int) p.K, g_ws_w1,
+                p.tiled1);
             p.w1_h = g_ws_w1;
         }
     } else {
@@ -988,71 +1002,75 @@ void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t row
 }
 
 void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
-             int64_t tokens, float* dst, int64_t ld, bool add, void* stream) {
+             int64_t tokens, float* dst, int64_t ld, bool add, void* stream, bool tiled) {
     if (tokens <= 0) return;
     if (add) {
         // MODE 6: float add
         ProdArgs<6> p{};
         p.w0 = w; p.ws0 = w_scale; p.act = act; p.gs = gs; p.K = K; p.rows = (int) rows; p.tokens = (int) tokens;
-        p.ld = (int) ld; p.dst_f = dst;
+        p.ld = (int) ld; p.dst_f = dst; p.tiled0 = tiled ? 1 : 0; p.tiled1 = p.tiled0;
         launch_prod(p, stream);
     } else {
         ProdArgs<0> p{};
         p.w0 = w; p.ws0 = w_scale; p.act = act; p.gs = gs; p.K = K; p.rows = (int) rows; p.tokens = (int) tokens;
-        p.ld = (int) ld; p.dst_f = dst;
+        p.ld = (int) ld; p.dst_f = dst; p.tiled0 = tiled ? 1 : 0; p.tiled1 = p.tiled0;
         launch_prod(p, stream);
     }
 }
 void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
-                  int64_t tokens, uint16_t* dst, int64_t ld, void* stream) {
+                  int64_t tokens, uint16_t* dst, int64_t ld, void* stream, bool tiled) {
     if (tokens <= 0) return;
     ProdArgs<1> p{};
     p.w0 = w; p.ws0 = w_scale; p.act = act; p.gs = gs; p.K = K; p.rows = (int) rows; p.tokens = (int) tokens;
-    p.ld = (int) ld; p.dst_bf = dst;
+    p.ld = (int) ld; p.dst_bf = dst; p.tiled0 = tiled ? 1 : 0; p.tiled1 = p.tiled0;
     launch_prod(p, stream);
 }
 void product_add_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
-                      int64_t tokens, uint16_t* dst, int64_t ld, void* stream) {
+                      int64_t tokens, uint16_t* dst, int64_t ld, void* stream, bool tiled) {
     if (tokens <= 0) return;
     ProdArgs<2> p{};
     p.w0 = w; p.ws0 = w_scale; p.act = act; p.gs = gs; p.K = K; p.rows = (int) rows; p.tokens = (int) tokens;
-    p.ld = (int) ld; p.dst_bf = dst;
+    p.ld = (int) ld; p.dst_bf = dst; p.tiled0 = tiled ? 1 : 0; p.tiled1 = p.tiled0;
     launch_prod(p, stream);
 }
 void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
-            const void* act, const float* gs, int64_t tokens, uint16_t* dst, int64_t ld, void* stream, float* amax) {
+            const void* act, const float* gs, int64_t tokens, uint16_t* dst, int64_t ld, void* stream, float* amax,
+            bool tiled) {
     if (tokens <= 0) return;
     if (amax) cudaMemsetAsync(amax, 0, (size_t) tokens * 4, (cudaStream_t) stream);
     ProdArgs<3> p{};
     p.w0 = w_gate; p.w1 = w_up; p.ws0 = s_gate; p.ws1 = s_up; p.act = act; p.gs = gs; p.K = K; p.rows = (int) rows;
     p.tokens = (int) tokens; p.ld = (int) ld; p.dst_bf = dst; p.amax = amax;
+    p.tiled0 = p.tiled1 = tiled ? 1 : 0;
     launch_prod(p, stream);
 }
 void swiglu_f32(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
-                const void* act, const float* gs, int64_t tokens, float* dst, int64_t ld, void* stream) {
+                const void* act, const float* gs, int64_t tokens, float* dst, int64_t ld, void* stream, bool tiled) {
     if (tokens <= 0) return;
     ProdArgs<4> p{};
     p.w0 = w_gate; p.w1 = w_up; p.ws0 = s_gate; p.ws1 = s_up; p.act = act; p.gs = gs; p.K = K; p.rows = (int) rows;
-    p.tokens = (int) tokens; p.ld = (int) ld; p.dst_f = dst;
+    p.tokens = (int) tokens; p.ld = (int) ld; p.dst_f = dst; p.tiled0 = p.tiled1 = tiled ? 1 : 0;
     launch_prod(p, stream);
 }
 void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows,
                             int64_t K, const void* act, const float* gs, int64_t tokens, const float* input_scale,
-                            void* out, float* out_gs, void* stream) {
+                            void* out, float* out_gs, void* stream, bool tiled) {
     if (tokens <= 0) return;
     ProdArgs<5> p{};
     p.w0 = w_gate; p.w1 = w_up; p.ws0 = s_gate; p.ws1 = s_up; p.act = act; p.gs = gs; p.K = K; p.rows = (int) rows;
     p.tokens = (int) tokens; p.input_scale = input_scale; p.q_codes = (uint8_t*) out;
     p.q_scales = p.q_codes + (size_t) tokens * (size_t) (rows / 2); p.q_gs = out_gs;
+    p.tiled0 = p.tiled1 = tiled ? 1 : 0;
     launch_prod(p, stream);
 }
 
 
 void product_bf16act(const void* w, const float* w_scale, int64_t rows, int64_t K, const uint16_t* act, int64_t tokens,
-                     float* y, int64_t ld, void* stream) {
+                     float* y, int64_t ld, void* stream, bool tiled) {
     if (tokens <= 0) return;
     const dim3 grid((unsigned) ((tokens + 255) / 256), (unsigned) (rows / 64));
     product_bf16act_kernel<<<grid, 512, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(w), act, w_scale,
-                                                                   (int) rows, (int) K, (int) tokens, y, (int) ld);
+                                                                   (int) rows, (int) K, (int) tokens, y, (int) ld,
+                                                                   tiled ? 1 : 0);
 }
 }  // namespace basalt::prefill::fp4_dense

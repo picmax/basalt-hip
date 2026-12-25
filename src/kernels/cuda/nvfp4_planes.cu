@@ -46,6 +46,27 @@ __global__ void from_blocks_kernel(const uint8_t* __restrict__ src, int64_t rows
     for (int s = 0; s < 4; ++s) sc[scale_index(r, 4 * b + s, K)] = blk[s];
 }
 
+// Canonical planes -> decode-tiled planes: one 64-row x 64-K block per CTA (2 KiB codes + 256 B scales).
+__global__ void tile_layout_kernel(const uint8_t* __restrict__ src, int64_t rows, int64_t K, uint8_t* __restrict__ dst) {
+    const int tid = (int) threadIdx.x;
+    const int64_t k64 = K / 64;
+    const int64_t row_tile = (int64_t) blockIdx.x, kblk = (int64_t) blockIdx.y;
+    const int64_t block = row_tile * k64 + kblk;
+    if (tid < 128) {
+        const int64_t r = row_tile * 64 + (tid >> 1);
+        const int half = tid & 1;
+        const uint4 v = *reinterpret_cast<const uint4*>(src + (size_t) r * (size_t) (K / 2) +
+                                                         (size_t) kblk * 32 + (size_t) half * 16);
+        *reinterpret_cast<uint4*>(dst + (size_t) block * 2048 + (size_t) (tid >> 1) * 32 + (size_t) half * 16) = v;
+    }
+    if (tid < 64) {
+        const int64_t r = row_tile * 64 + tid;
+        const uint32_t v = *reinterpret_cast<const uint32_t*>(src + scale_offset(rows, K) +
+                                                              (size_t) scale_index(r, (int64_t) 4 * kblk, K));
+        *reinterpret_cast<uint32_t*>(dst + scale_offset(rows, K) + (size_t) block * 256 + (size_t) tid * 4) = v;
+    }
+}
+
 // The inverse: one thread per (row, 64-value block).
 __global__ void to_blocks_kernel(const uint8_t* __restrict__ src, int64_t rows, int64_t K, uint8_t* __restrict__ dst) {
     const int64_t nb = K / 64;
@@ -66,13 +87,16 @@ __global__ void to_blocks_kernel(const uint8_t* __restrict__ src, int64_t rows, 
 
 // one thread per 16-value group: its UE4M3 scale times each E2M1 code, exact in bf16 (a code has at most 2 significant
 // bits, a scale 4), 16 bf16 values out as two 16-byte stores
-__global__ void to_bf16_kernel(const uint8_t* __restrict__ src, int64_t rows, int64_t K, uint16_t* __restrict__ dst) {
+__global__ void to_bf16_kernel(const uint8_t* __restrict__ src, int64_t rows, int64_t K, uint16_t* __restrict__ dst,
+                               bool tiled) {
     const int64_t ng = K / 16;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * ng) return;
     const int64_t r = i / ng, gi = i - r * ng;
-    const float s = float(*reinterpret_cast<const __nv_fp8_e4m3*>(src + scale_offset(rows, K) + scale_index(r, gi, K)));
-    const uint2 c = *reinterpret_cast<const uint2*>(src + r * (K / 2) + gi * 8);
+    const size_t scoff = tiled ? (size_t) tiled_scale_offset(r, gi, K) : (size_t) scale_index(r, gi, K);
+    const float s = float(*reinterpret_cast<const __nv_fp8_e4m3*>(src + scale_offset(rows, K) + scoff));
+    const size_t cdoff = tiled ? tiled_code_offset(r, gi * 8, K) : ((size_t) r * (size_t) (K / 2) + (size_t) gi * 8);
+    const uint2 c = *reinterpret_cast<const uint2*>(src + cdoff);
     const unsigned w[2] = {c.x, c.y};
     unsigned out[8];
     constexpr float kE2m1[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
@@ -161,13 +185,13 @@ void round_planes(V val, int64_t rows, int64_t K, void* planes, float* scale, cu
 }
 }  // namespace
 
-void to_bf16(const void* planes, int64_t rows, int64_t K, uint16_t* out, void* stream) {
+void to_bf16(const void* planes, int64_t rows, int64_t K, uint16_t* out, void* stream, bool tiled) {
     if (!fits(rows, K)) {
         basalt::log::error("basalt", "nvfp4 planes: a [%lld x %lld] matrix", (long long) rows, (long long) K);
         std::exit(1);
     }
     const int64_t n = rows * (K / 16);
-    to_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const uint8_t*) planes, rows, K, out);
+    to_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const uint8_t*) planes, rows, K, out, tiled);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "nvfp4 planes: %s", cudaGetErrorString(e));
@@ -201,6 +225,20 @@ void from_blocks(const void* blocks, int64_t rows, int64_t K, void* planes, void
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "nvfp4 planes: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void tile_layout(const void* src, void* dst, int64_t rows, int64_t K, void* stream) {
+    if (!fits(rows, K) || K % 64 != 0) {
+        basalt::log::error("basalt", "nvfp4p::tile_layout: %lld x %lld", (long long) rows, (long long) K);
+        std::exit(1);
+    }
+    const dim3 grid((unsigned) (rows / 64), (unsigned) (K / 64));
+    tile_layout_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>((const uint8_t*) src, rows, K, (uint8_t*) dst);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "nvfp4p::tile_layout: %s", cudaGetErrorString(e));
         std::exit(1);
     }
 }

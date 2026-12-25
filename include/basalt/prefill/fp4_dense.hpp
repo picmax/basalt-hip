@@ -49,33 +49,33 @@ void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t row
 /// dst[t * ld + r] (+)= gs[t] * (*w_scale) * sum_k w[r][k] x[t][k], r < rows, t < tokens.  w: planes of rows x K
 /// (nvfp4p::bytes); w_scale: the matrix's device FP32 scale.  add: dst += (the residual epilogue), else dst = .
 void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
-             int64_t tokens, float* dst, int64_t ld, bool add, void* stream);
+             int64_t tokens, float* dst, int64_t ld, bool add, void* stream, bool tiled = false);
 
 /// product's Store into a BF16 dst (rounded once).
 void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
-                  int64_t tokens, uint16_t* dst, int64_t ld, void* stream);
+                  int64_t tokens, uint16_t* dst, int64_t ld, void* stream, bool tiled = false);
 
 /// product's Add into a BF16 dst (the residual stream): the BF16 value widened, the product added in fp32, rounded once.
 void product_add_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
-                      int64_t tokens, uint16_t* dst, int64_t ld, void* stream);
+                      int64_t tokens, uint16_t* dst, int64_t ld, void* stream, bool tiled = false);
 
 /// dst[t * ld + r] = silu(s_gate * g) * (s_up * u) rounded to BF16 (dst holds the BF16 bits), g and u the products of
 /// gate / up (two plane matrices of rows x K, the gate and up scales on the device) with the token's scale applied to both;
 /// r < rows.  amax (optional, `tokens` floats): each token's largest |output| as stored, for quantize_amax.
 void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
             const void* act, const float* gs, int64_t tokens, uint16_t* dst, int64_t ld, void* stream,
-            float* amax = nullptr);
+            float* amax = nullptr, bool tiled = false);
 /// swiglu's values in FP32 (dst floats, not rounded): silu(s_gate * g) * (s_up * u), for a static-scale quantize after it.
 void swiglu_f32(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
-                const void* act, const float* gs, int64_t tokens, float* dst, int64_t ld, void* stream);
+                const void* act, const float* gs, int64_t tokens, float* dst, int64_t ld, void* stream, bool tiled = false);
 /// swiglu_f32's values quantized as quantize_static quantizes them (input_scale), without the FP32 rows: `out` an
 /// activation of `rows` columns for the next product, out_gs its token scales (neither over act or gs).
 void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows,
                             int64_t K, const void* act, const float* gs, int64_t tokens, const float* input_scale, void* out,
-                            float* out_gs, void* stream);
+                            float* out_gs, void* stream, bool tiled = false);
 
 /// HIP: NVFP4 planes weights times packed BF16 rows ([tokens][K]), tensor scale applied to sums (drafter prompt).
 void product_bf16act(const void* w, const float* w_scale, int64_t rows, int64_t K, const uint16_t* act, int64_t tokens,
-                     float* y, int64_t ld, void* stream);
+                     float* y, int64_t ld, void* stream, bool tiled = false);
 
 }  // namespace basalt::prefill::fp4_dense

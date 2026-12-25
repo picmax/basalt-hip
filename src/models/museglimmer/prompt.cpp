@@ -306,11 +306,11 @@ void PromptPath::tail_logits(int rows, float* logits, cudaStream_t st) {
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
 #if defined(BASALT_HIP) || defined(__HIP_PLATFORM_AMD__)
     if (!main_bits_) {
-        fp4d::product_bf16act(w.w, w.scale, w.rows, w.K, static_cast<const uint16_t*>(act), rows, y, ld, st);
+        fp4d::product_bf16act(w.w, w.scale, w.rows, w.K, static_cast<const uint16_t*>(act), rows, y, ld, st, w.tiled);
         return;
     }
 #endif
-    bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
+    bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st, w.tiled);
     const uint16_t* wb = wb_;
     const cublasHandle_t h = (cublasHandle_t) blas_;
     cublasSetStream(h, st);
@@ -483,14 +483,14 @@ void PromptPath::adapted_mlp(int l, int rows, int adapter, cudaStream_t st) {
         const float* x = x_ + (size_t) t0 * E;
         float* y = mlp_ + (size_t) t0 * E;
         fp4d::rms_norm_quantize_static(x, w.ffn_norm, g.rms_eps, n, E, w.in_gate_up, a4_, gs_, st);
-        fp4d::product(w.gate.w, w.gate.scale, F, E, a4_, gs_, n, gate, F, false, st);
-        fp4d::product(w.up.w, w.up.scale, F, E, a4_, gs_, n, up, F, false, st);
+        fp4d::product(w.gate.w, w.gate.scale, F, E, a4_, gs_, n, gate, F, false, st, w.gate.tiled);
+        fp4d::product(w.up.w, w.up.scale, F, E, a4_, gs_, n, up, F, false, st, w.up.tiled);
         stq_rms_norm_f32(x, w.ffn_norm, g.rms_eps, n, (int) E, tmp_, st);
         const adapter::Step gu[] = {{place_of(l, At::MlpGate), gate, F}, {place_of(l, At::MlpUp), up, F}}, dn{place_of(l, At::Down), y, E};
         adapter::chunk(*m.adapters(), m.device(), adapter, gu, tmp_, Num::F32, Num::F32, n, ad_z_, st);
         bk::swiglu_scaled(gate, up, nullptr, nullptr, gate, n, F, F, st);
         fp4d::quantize_static(gate, n, F, F, w.in_down, a4d_, gsd_, st);
-        fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, n, y, E, false, st);
+        fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, n, y, E, false, st, w.down.tiled);
         adapter::chunk(*m.adapters(), m.device(), adapter, {&dn, 1}, gate, Num::F32, Num::F32, n, ad_z_, st);
     }
 }
@@ -615,7 +615,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             static const bool old_mlp = std::getenv("BASALT_MLP_OLD") != nullptr;
             if (old_mlp || rows < 384 || !qkv_predecoded(l, rows, st))
                 stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
-        } else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        } else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st, w.qgkv.tiled);
         pmark(1);
         if (has(l, {At::Q, At::Gate, At::K, At::V})) {   // the projections' input again, not rounded to FP4
             stq_rms_norm_f32(x_, w.attn_norm, g.rms_eps, rows, E, tmp_, st);
@@ -682,7 +682,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                 stq_prompt_gemm(dense_of(w.stq_o), att_, false, out, E, rows, stq_, st);
         } else {
             fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
-            fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, out, E, false, st);
+            fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, out, E, false, st, w.o.tiled);
         }
         pmark(4);
         if (has(l, {At::O})) adapt(l, {{At::O, out}}, E, att_);
@@ -717,8 +717,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             adapted_mlp(l, rows, adapter, st);
         } else if (!w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob) {
             fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
-            fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
-            fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
+            fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st, w.gate.tiled);
+            fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st, w.down.tiled);
         } else {
             throw std::runtime_error("museglimmer prompt: mixed STQ and NVFP4 within one layer's MLP is not supported");
         }
