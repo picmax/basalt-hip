@@ -882,6 +882,17 @@ static bool g_pre_init_tried = false;
 struct PreEntry { const void* ptr; uint8_t* dev; };
 static PreEntry g_pre_entries[256];
 static int g_pre_n = 0;
+// The decoded FP8 weight cache is optional: a consumer that needs the card's spare memory (the vision encoder) can drop
+// it here and the next prompt rebuilds it from the packed weights.
+extern "C" void basalt_hip_prefill_fp8_cache_release() {
+    if (g_pre_pool) {
+        cudaFree(g_pre_pool);
+        g_pre_pool = nullptr;
+    }
+    g_pre_cap = g_pre_used = 0;
+    g_pre_n = 0;
+    g_pre_init_tried = false;
+}
 static PreEntry* pre_lookup(const void* p) {
     for (int i = 0; i < g_pre_n; ++i) if (g_pre_entries[i].ptr == p) return &g_pre_entries[i];
     return nullptr;

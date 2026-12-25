@@ -4,6 +4,9 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/vision/video.hpp"
 
+// Provided by the HIP FP8 prefill stub; absent in CUDA builds. The decoded-weight cache is optional and may be dropped.
+extern "C" __attribute__((weak)) void basalt_hip_prefill_fp8_cache_release();
+
 namespace basalt::models::museglimmer {
 
 void Session::tail_head_from_xn(int rows, cudaStream_t st) {
@@ -121,6 +124,9 @@ model::Result Session::lend_encoder() {
                         if (drop_graphs) clear_graphs();
                         sh->prompt.park();
                         size_t free_b = 0, total_b = 0;
+                        core::gpu_mem_info(&free_b, &total_b);
+                        if (free_b >= want + spare) return true;
+                        if (basalt_hip_prefill_fp8_cache_release) basalt_hip_prefill_fp8_cache_release();
                         core::gpu_mem_info(&free_b, &total_b);
                         if (free_b >= want + spare) return true;
                         std::string ue;
