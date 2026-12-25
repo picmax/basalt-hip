@@ -71,6 +71,15 @@ enum class Epilogue {
 constexpr int kMaxMatrices = 3;
 
 /// One call: up to three matrices of the same K and format against the same activations, one launch.
+struct QgkvPrep {   // fused head prep in a 128-row tiled NVFP4 projection (query heads 0..n_head-1)
+    int enabled = 0, n_head = 0, rot = 0;
+    const int32_t* pos = nullptr;
+    const float* rope_lo = nullptr;
+    const float* rope_hi = nullptr;
+    float* q_out = nullptr;
+    float q_scale = 1.f, eps = 1e-5f;
+};
+
 struct Call {
     Format fmt = Format::F8;
     int64_t K = 0;
@@ -78,6 +87,7 @@ struct Call {
     int n = 1;
     Epilogue epi = Epilogue::Store;
     void* act_out = nullptr;   // SwiGLU: h also as bf16 rows for the next product ([16][rows], act_bytes(rows)); m[0].y may be null
+    QgkvPrep qprep;            // optional fused prep for q heads in Store
 };
 
 /// The device whose SM count plans every call (its K slices, so its rounding); -1 (the default): the current one.  A card

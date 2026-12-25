@@ -2118,11 +2118,49 @@ __global__ void __launch_bounds__(64) wgemm_nv_reg2_store_kernel(WmArgs a) {
 
 // BM16 NVFP4 stream-K in the tiled layout with 128-row blocks: 4 warps, each computing two 16-row WMMA tiles
 // and reusing its 16-row A fragment across both (halves the A/LUT shared traffic per weight byte).
+__device__ __forceinline__ void wm_qgkv_finish(float* sq, const wgemm::QgkvPrep& qp, int T, int head, int tid) {
+    const int warp = tid >> 5, lane = tid & 31;
+    for (int tok = warp; tok < T; tok += 4) {
+        const int pos = (int) qp.pos[tok];
+        float x[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x[i] = sq[tok * 128 + lane * 4 + i];
+        float ss = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) ss += x[i] * x[i];
+        float v = ss;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        const float inv = 1.0f / sqrtf(v / 128.0f + qp.eps);
+        const float f = inv * qp.q_scale;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x[i] *= f;
+        float other[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) other[i] = __shfl_xor_sync(0xffffffffu, x[i], 16);
+        const bool hi = lane >= 16;
+        const float2* lo_row = reinterpret_cast<const float2*>(qp.rope_lo) + (size_t) (pos & 255) * 64;
+        const float2* hi_row = reinterpret_cast<const float2*>(qp.rope_hi) + (size_t) (pos >> 8) * 64;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = (lane & 15) * 4 + i;
+            if (d >= qp.rot) continue;
+            const float2 a = hi_row[d], b = lo_row[d];
+            const float c = a.x * b.x - a.y * b.y, sn = a.y * b.x + a.x * b.y;
+            x[i] = hi ? x[i] * c + other[i] * sn : x[i] * c - other[i] * sn;
+        }
+        float* o = qp.q_out + ((size_t) tok * (size_t) qp.n_head + (size_t) head) * 128 + lane * 4;
+        *reinterpret_cast<float4*>(o) = make_float4(x[0], x[1], x[2], x[3]);
+    }
+}
+
+template <int QP>
 __global__ void __launch_bounds__(128, 4) wgemm_nv_streamk_reg2_kernel(WmArgs a, int tiles, int stages, int chunk,
                                                                     int maxp, float* __restrict__ part,
                                                                     int* __restrict__ tickets) {
     constexpr int BN = 128, BK = 64;
     __shared__ __align__(16) uint16_t sA[2][16][64];
+    __shared__ float sQ[QP ? 16 * 128 : 1];
     __shared__ int sdone;
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int l16 = lane & 15, hi_l = lane >> 4;
@@ -2221,6 +2259,18 @@ __global__ void __launch_bounds__(128, 4) wgemm_nv_streamk_reg2_kernel(WmArgs a,
                     m0m.y16[(size_t) tok * (size_t) m0m.ld_y + (size_t) wrow0] = bf16_from_f32(v0);
                     m0m.y16[(size_t) tok * (size_t) m0m.ld_y + (size_t) wrow1] = bf16_from_f32(v1);
                 }
+                if constexpr (QP) {
+                    if (tile < a.c.qprep.n_head) {
+                        sQ[tok * 128 + rowNet0] = v0;
+                        sQ[tok * 128 + rowNet1] = v1;
+                    }
+                }
+            }
+            if constexpr (QP) {
+                if (tile < a.c.qprep.n_head) {
+                    __syncthreads();
+                    wm_qgkv_finish(sQ, a.c.qprep, a.T, tile, tid);
+                }
             }
             __syncthreads();
         } else {
@@ -2264,6 +2314,18 @@ __global__ void __launch_bounds__(128, 4) wgemm_nv_streamk_reg2_kernel(WmArgs a,
                     } else if (m0m.y16) {
                         m0m.y16[(size_t) tok * (size_t) m0m.ld_y + (size_t) wrow0] = bf16_from_f32(v0);
                         m0m.y16[(size_t) tok * (size_t) m0m.ld_y + (size_t) wrow1] = bf16_from_f32(v1);
+                    }
+                    if constexpr (QP) {
+                        if (tile < a.c.qprep.n_head) {
+                            sQ[tok * 128 + rowNet0] = v0;
+                            sQ[tok * 128 + rowNet1] = v1;
+                        }
+                    }
+                }
+                if constexpr (QP) {
+                    if (tile < a.c.qprep.n_head) {
+                        __syncthreads();
+                        wm_qgkv_finish(sQ, a.c.qprep, a.T, tile, tid);
                     }
                 }
                 __syncthreads();
@@ -2443,8 +2505,8 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
             const int tpc = (tiles + cap - 1) / cap;
             const int chunk = stages * tpc;
             const int grid = (tiles + tpc - 1) / tpc;
-            wgemm_nv_streamk_reg2_kernel<<<dim3((unsigned) grid), 128, 0, st>>>(a, tiles, stages, chunk, 2,
-                                                                                ws.partial, ws.tickets);
+            wgemm_nv_streamk_reg2_kernel<0><<<dim3((unsigned) grid), 128, 0, st>>>(a, tiles, stages, chunk, 2,
+                                                                                   ws.partial, ws.tickets);
             ck("wgemm::gemm_reg2_persist");
             return;
         }
@@ -2460,8 +2522,12 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
             int maxp = 1 + (stages + chunk - 1) / chunk;
             if (maxp < 2) maxp = 2;
             if ((size_t) tiles * (size_t) maxp * 4096u <= ws.partial_floats && tiles <= ws.tickets_n) {
-                wgemm_nv_streamk_reg2_kernel<<<dim3((unsigned) grid), 128, 0, st>>>(a, tiles, stages, chunk, maxp,
-                                                                                    ws.partial, ws.tickets);
+                if (c.qprep.enabled && (int) c.m[0].rows / 128 >= c.qprep.n_head)
+                    wgemm_nv_streamk_reg2_kernel<1><<<dim3((unsigned) grid), 128, 0, st>>>(a, tiles, stages, chunk, maxp,
+                                                                                        ws.partial, ws.tickets);
+                else
+                    wgemm_nv_streamk_reg2_kernel<0><<<dim3((unsigned) grid), 128, 0, st>>>(a, tiles, stages, chunk, maxp,
+                                                                                        ws.partial, ws.tickets);
                 ck("wgemm::gemm_streamk2");
                 return;
             }

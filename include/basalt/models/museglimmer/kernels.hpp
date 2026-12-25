@@ -133,6 +133,7 @@ struct Prep {
     /// decode: the keys a segment's last row reads before its own position (its window's, at most this many, the
     /// latest) are prefetched into L2 before the wait, so the attention after the prep finds them there (0: none)
     int64_t warm_keys = 0;
+    bool skip_q = false;                  ///< decode: the q heads are prepared in the qgkv projection epilogue
 };
 void attn_prep(const Prep& p, int rows, void* stream);
 

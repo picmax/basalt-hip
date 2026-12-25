@@ -110,7 +110,8 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
 
 // y [rows][m.rows], its rows `ld_y` apart, = m times the bf16 rows of `act` (window_gemm.hpp's). An 8-bit pack's matrix
 // (`ld_y` is m.rows): the rows widened to fp32 (exact), rounded to Q8_1 and multiplied on the MXFP8 decode kernel, W8A8.
-void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st) {
+void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st,
+                      const Prep* qp) {
     if (m_.pack().mx8) {
         bk::to_f32(static_cast<const uint16_t*>(act), x.mx_in, (int64_t) rows * m.K, st);
         bk::native_quantize_q8_1(x.mx_in, x.mx_q, (int) m.K, rows, st);
@@ -123,6 +124,17 @@ void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int
     c.m[0] = {m.w, m.rows, m.scale, y, ld_y};
     c.m[0].tiled = m.tiled;
     c.n = 1;
+    if (qp) {
+        c.qprep.enabled = 1;
+        c.qprep.n_head = qp->sh.n_head;
+        c.qprep.rot = qp->sh.rot;
+        c.qprep.pos = qp->pos;
+        c.qprep.rope_lo = qp->rope.lo;
+        c.qprep.rope_hi = qp->rope.hi;
+        c.qprep.q_out = qp->q_out;
+        c.qprep.q_scale = qp->q_scale;
+        c.qprep.eps = qp->eps;
+    }
     wg::gemm(c, act, rows, x.ws, st);
 }
 
@@ -275,9 +287,6 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         fmark(0);
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
-        if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
-        else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
-        adapt(x, l, {{At::Q, x.qg}, {At::Gate, x.qg + qd}, {At::K, x.qg + 2 * qd}, {At::V, x.qg + 2 * qd + kd}}, QG, x.act, rows, st);
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
         p.pos = pos;
@@ -288,6 +297,12 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         p.kv = kv_segs(l);
         p.tree = tree_pos;
         p.warm_keys = (m_.kv_host_vmm() && s.window == 0) ? 0 : kWarmKeys;
+        const bool fused_qprep = !w.stq_qgkv.blob && !m_.pack().mx8 && w.qgkv.tiled && rows <= 16 &&
+                                 w.qgkv.rows % 128 == 0 && (int) (w.qgkv.rows / 128) >= s.n_head;
+        if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
+        else product(x, w.qgkv, x.qg, QG, rows, x.act, st, fused_qprep ? &p : nullptr);
+        if (fused_qprep) p.skip_q = true;
+        adapt(x, l, {{At::Q, x.qg}, {At::Gate, x.qg + qd}, {At::K, x.qg + 2 * qd}, {At::V, x.qg + 2 * qd + kd}}, QG, x.act, rows, st);
         fmark(1);
         attn_prep(p, rows, st);
         fmark(2);
