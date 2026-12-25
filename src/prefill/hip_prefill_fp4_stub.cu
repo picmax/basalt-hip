@@ -327,7 +327,7 @@ __global__ void __launch_bounds__(512) product_kernel(ProdArgs<MODE> p) {
     }
     __syncthreads();
     const int wg = warp >> 2, wn = warp & 3, l16 = lane & 15, hi_l = lane >> 4;
-    const int bn0 = (int) blockIdx.x * BN, m0 = (int) blockIdx.y * BM;
+    const int bn0 = (int) blockIdx.y * BN, m0 = (int) blockIdx.x * BM;
     const int K = (int) p.K;
     const int rows = p.rows;
     const uint8_t* w0 = (const uint8_t*) p.w0;
@@ -868,7 +868,7 @@ void launch_prod(ProdArgs<MODE>& p, void* stream) {
     const int prew = prew_env >= 0 ? (prew_env ? 1 : 0) : 0;
     p.prew = prew;
     static const int fp8_env = std::getenv("BASALT_FP8") ? std::atoi(std::getenv("BASALT_FP8")) : 1;
-    const dim3 grid((unsigned) (p.rows / 64), (unsigned) ((p.tokens + 255) / 256));
+    const dim3 grid((unsigned) ((p.tokens + 255) / 256), (unsigned) ((p.rows + 63) / 64));
     if (fp8_env) {
         if (!g_fp8_lut_ready) {
             init_fp8_lut_kernel<<<16, 256, 0, (cudaStream_t) stream>>>();
