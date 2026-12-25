@@ -196,7 +196,7 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
         std::printf("max relative error %.3g at reference %.6g, output %.6g\n", max_relative, worst_ref, worst_out);
     {
         const bool fp8 = !(std::getenv("BASALT_ATTN_F16") && std::atoi(std::getenv("BASALT_ATTN_F16")) != 0) &&
-                         (std::getenv("BASALT_ATTN_FP8") && std::atoi(std::getenv("BASALT_ATTN_FP8")) != 0);
+                         !(std::getenv("BASALT_ATTN_FP8") && std::atoi(std::getenv("BASALT_ATTN_FP8")) == 0);
         const double tol_rel = fp8 ? 0.12 : 2e-3, tol_abs = fp8 ? 0.8 : 2e-2;
         check(rel < tol_rel && max_err < tol_abs, name);
     }

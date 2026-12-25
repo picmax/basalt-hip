@@ -439,6 +439,89 @@ __device__ __forceinline__ uint2 pack_f8x8(const float v[8]) {
     const uint32_t p3 = __builtin_amdgcn_cvt_pk_fp8_f32(v[6], v[7], 0u, false);
     return make_uint2((p0 & 0xffffu) | ((p1 & 0xffffu) << 16), (p2 & 0xffffu) | ((p3 & 0xffffu) << 16));
 }
+__device__ __forceinline__ uint32_t pack_f8x4(const float v[4]) {
+    const uint32_t p0 = __builtin_amdgcn_cvt_pk_fp8_f32(v[0], v[1], 0u, false);
+    const uint32_t p1 = __builtin_amdgcn_cvt_pk_fp8_f32(v[2], v[3], 0u, false);
+    return (p0 & 0xffffu) | ((p1 & 0xffffu) << 16);
+}
+__device__ __forceinline__ void kv_load4(const KvReader& rd, KvType type, int kvh, int dim0, int64_t pos,
+                                          float out[4]) {
+    const int64_t cell = pos % rd.cap;
+    if (type == KvType::I8) {
+        const uint8_t* base = rd.base + (int64_t) cell * (rd.cs ? rd.cs : (int64_t) rd.n_kv * HD);
+        const uint32_t w = *reinterpret_cast<const uint32_t*>(base + (size_t) kvh * HD + dim0);
+        const uint16_t sb = *reinterpret_cast<const uint16_t*>(base + (size_t) rd.n_kv * HD +
+                            (size_t) (kvh * (HD / kKvGroup) + dim0 / kKvGroup) * 2);
+        const float sc = __half2float(__ushort_as_half(sb));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) out[i] = (float) (int8_t) (w >> (8 * i)) * sc;
+        return;
+    }
+    if (type == KvType::F16) {
+        const uint8_t* base = rd.base + (int64_t) cell * (rd.cs ? rd.cs : (int64_t) rd.n_kv * HD * 2);
+        const uint2 w = *reinterpret_cast<const uint2*>(base + (size_t) kvh * HD * 2 + (size_t) dim0 * 2);
+        const uint32_t hw[2] = {w.x, w.y};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&hw[i]));
+            out[2 * i] = f.x; out[2 * i + 1] = f.y;
+        }
+        return;
+    }
+    if (type == KvType::F8) {
+        const uint8_t* base = rd.base + (int64_t) cell * (rd.cs ? rd.cs : (int64_t) rd.n_kv * HD);
+        const uint32_t w = *reinterpret_cast<const uint32_t*>(base + (size_t) kvh * HD + dim0);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const __half_raw hr = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) ((w >> (8 * i)) & 0xffu), __NV_E4M3);
+            out[i] = __half2float(__half(hr));
+        }
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) out[i] = rd.at(kvh, dim0 + i, pos);
+}
+
+// Decode the attention's key/value span once into FP8 buffers (K with a per-(key,kv-head) scale;
+// V with the existing per-(kv-head,dim) vmax/vfin scale) so every query tile reads FP8 directly.
+__global__ void __launch_bounds__(256) attn_fp8_predecode_kernel(const AttnPrompt p, int64_t key_base, int64_t nkeys,
+                                                                   const float* __restrict__ vinv,
+                                                                   uint8_t* __restrict__ kbuf,
+                                                                   uint8_t* __restrict__ vbuf,
+                                                                   float* __restrict__ kscale) {
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) threadIdx.x & 31;
+    const int task = (int) blockIdx.x * 8 + warp;
+    const int n_kv = p.sh.n_kv;
+    if ((int64_t) task >= nkeys * n_kv) return;
+    const int kvh = task % n_kv;
+    const int64_t ji = task / n_kv;
+    const int64_t pos = key_base + ji;
+    const int dim0 = lane * 4;
+    const KvReader kr = {static_cast<const uint8_t*>(p.kv.k), p.kv_type, n_kv, p.kv.cap, p.kv.cs,
+                         kv_cell_bytes(KvType::N4, n_kv, HD)};
+    const KvReader vr = {static_cast<const uint8_t*>(p.kv.v), p.kv_type, n_kv, p.kv.cap, p.kv.vcs,
+                         kv_cell_bytes(KvType::N4, n_kv, HD)};
+    float kv[4], vv[4];
+    kv_load4(kr, p.kv_type, kvh, dim0, pos, kv);
+    kv_load4(vr, p.kv_type, kvh, dim0, pos, vv);
+    float lmax = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) lmax = fmaxf(lmax, fabsf(kv[i]));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, o));
+    const float ks_ = lmax > 0.f ? lmax / 448.f : 0.f;
+    const float invk = lmax > 0.f ? 448.f / lmax : 0.f;
+    float kq[4], vq[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        kq[i] = kv[i] * invk;
+        vq[i] = vv[i] * vinv[kvh * HD + dim0 + i];
+    }
+    const size_t base = ((size_t) ji * (size_t) n_kv + (size_t) kvh) * (size_t) HD + (size_t) dim0;
+    *reinterpret_cast<uint32_t*>(kbuf + base) = pack_f8x4(kq);
+    *reinterpret_cast<uint32_t*>(vbuf + base) = pack_f8x4(vq);
+    if (lane == 0) kscale[(size_t) ji * (size_t) n_kv + (size_t) kvh] = ks_;
+}
 
 __global__ void attn_fp8_vmax_kernel(const AttnPrompt p, int64_t kend, uint32_t* __restrict__ vmax) {
     const int kvh = (int) blockIdx.x, d = (int) threadIdx.x;
@@ -462,8 +545,11 @@ __global__ void attn_fp8_vfin_kernel(uint32_t* __restrict__ vmax, float* __restr
 }
 
 __global__ void __launch_bounds__(256) attn_prompt_fp8_kernel(const AttnPrompt p, int rows, int64_t k_min,
-                                                                const float* __restrict__ vinv,
-                                                                const float* __restrict__ vfac) {
+                                                                const float* __restrict__ vfac,
+                                                                const uint8_t* __restrict__ kbuf,
+                                                                const uint8_t* __restrict__ vbuf,
+                                                                const float* __restrict__ kscale,
+                                                                int64_t key_base, int64_t key_end) {
     const int kvh = (int) blockIdx.y, group = (int) blockIdx.z;
     const int n_head = p.sh.n_head, n_kv = p.sh.n_kv;
     if (n_kv <= 0 || n_head % n_kv != 0 || kvh >= n_kv) return;
@@ -486,15 +572,11 @@ __global__ void __launch_bounds__(256) attn_prompt_fp8_kernel(const AttnPrompt p
     const int head = kvh * G + group * 8 + warp;
     const bool active = group * 8 + warp < G;
 
-    __shared__ __align__(16) uint8_t sK[16][136];
-    __shared__ __align__(16) uint8_t sVt[kWmmaHD][24];
-    __shared__ __align__(16) uint8_t sP[8][16][24];
+    __shared__ __align__(16) uint8_t sK[32][136];
+    __shared__ __align__(16) uint8_t sVt[2][kWmmaHD][24];
+    __shared__ __align__(16) uint8_t sP[2][8][16][24];
     __shared__ float sQS[8][16];
-    __shared__ float sKS[16];
-    __shared__ float sVI[kWmmaHD];
-
-    if (tid < kWmmaHD) sVI[tid] = vinv[kvh * kWmmaHD + tid];
-    __syncthreads();
+    __shared__ float sKS[32];
 
     const KvReader kr = {static_cast<const uint8_t*>(p.kv.k), p.kv_type, n_kv, p.kv.cap, p.kv.cs,
                          kv_cell_bytes(KvType::N4, n_kv, kWmmaHD)};
@@ -549,98 +631,51 @@ __global__ void __launch_bounds__(256) attn_prompt_fp8_kernel(const AttnPrompt p
 #pragma unroll
     for (int db = 0; db < 8; ++db) oo[db] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    const int key_tid = tid >> 4, g8 = tid & 15;
+    const int key_lane = tid >> 4, g8 = tid & 15;
     const int dim0 = g8 * 8;
 
-    for (int64_t base_pos = lo_min; base_pos <= hi_max; base_pos += 16) {
-        const int count = (int) min((int64_t) 16, hi_max - base_pos + 1);
-        if (key_tid < 16) {
-            if (key_tid < count) {
-                const int64_t kp = base_pos + key_tid;
-                const int64_t kcell = kp % p.kv.cap;
-                float kv[8], vv[8];
-                if (p.kv_type == KvType::I8) {
-                    const uint8_t* kb = kr.base + (p.kv.cs ? kcell * (int64_t) p.kv.cs : kcell * (int64_t) n_kv * kWmmaHD);
-                    const uint8_t* vb = vr.base + (p.kv.vcs ? kcell * (int64_t) p.kv.vcs : kcell * (int64_t) n_kv * kWmmaHD);
-                    const uint2 kc = *reinterpret_cast<const uint2*>(kb + (size_t) kvh * kWmmaHD + dim0);
-                    const uint2 vc = *reinterpret_cast<const uint2*>(vb + (size_t) kvh * kWmmaHD + dim0);
-                    const uint16_t ksb = *reinterpret_cast<const uint16_t*>(kb + (size_t) n_kv * kWmmaHD +
-                                             (size_t) (kvh * (kWmmaHD / kKvGroup) + (dim0 / kKvGroup)) * 2);
-                    const uint16_t vsb = *reinterpret_cast<const uint16_t*>(vb + (size_t) n_kv * kWmmaHD +
-                                             (size_t) (kvh * (kWmmaHD / kKvGroup) + (dim0 / kKvGroup)) * 2);
-                    const float ksc = __half2float(__ushort_as_half(ksb));
-                    const float vsc = __half2float(__ushort_as_half(vsb));
-                    const uint32_t kw[2] = {kc.x, kc.y}, vw[2] = {vc.x, vc.y};
+    for (int64_t base_pos = lo_min; base_pos <= hi_max; base_pos += 32) {
+        const int count = (int) min((int64_t) 32, hi_max - base_pos + 1);
 #pragma unroll
-                    for (int w = 0; w < 2; ++w) {
-#pragma unroll
-                        for (int i = 0; i < 4; ++i) {
-                            kv[4 * w + i] = (float) (int8_t) (kw[w] >> (8 * i)) * ksc;
-                            vv[4 * w + i] = (float) (int8_t) (vw[w] >> (8 * i)) * vsc;
-                        }
-                    }
-                } else if (p.kv_type == KvType::F16) {
-                    const uint8_t* kb = kr.base + (p.kv.cs ? kcell * (int64_t) p.kv.cs : kcell * (int64_t) n_kv * kWmmaHD * 2);
-                    const uint8_t* vb = vr.base + (p.kv.vcs ? kcell * (int64_t) p.kv.vcs : kcell * (int64_t) n_kv * kWmmaHD * 2);
-                    const uint4 k4 = *reinterpret_cast<const uint4*>(kb + (size_t) kvh * kWmmaHD * 2 + (size_t) dim0 * 2);
-                    const uint4 v4 = *reinterpret_cast<const uint4*>(vb + (size_t) kvh * kWmmaHD * 2 + (size_t) dim0 * 2);
-                    const uint32_t kw4[4] = {k4.x, k4.y, k4.z, k4.w};
-                    const uint32_t vw4[4] = {v4.x, v4.y, v4.z, v4.w};
-#pragma unroll
-                    for (int w = 0; w < 4; ++w) {
-                        const float2 fk = __half22float2(*reinterpret_cast<const __half2*>(&kw4[w]));
-                        const float2 fv = __half22float2(*reinterpret_cast<const __half2*>(&vw4[w]));
-                        kv[2 * w] = fk.x; kv[2 * w + 1] = fk.y;
-                        vv[2 * w] = fv.x; vv[2 * w + 1] = fv.y;
-                    }
-                } else {
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        kv[i] = kr.at(kvh, dim0 + i, kp);
-                        vv[i] = vr.at(kvh, dim0 + i, kp);
-                    }
-                }
-                float lmax = 0.f;
-#pragma unroll
-                for (int i = 0; i < 8; ++i) lmax = fmaxf(lmax, fabsf(kv[i]));
-                lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, 1));
-                lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, 2));
-                lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, 4));
-                lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, 8));
-                const float ks_ = lmax > 0.f ? lmax / 448.f : 0.f;
-                const float invk = lmax > 0.f ? 448.f / lmax : 0.f;
-                if (g8 == 0) sKS[key_tid] = ks_;
-#pragma unroll
-                for (int i = 0; i < 8; ++i) kv[i] *= invk;
-                const uint2 kq = pack_f8x8(kv);
+        for (int jt = 0; jt < 2; ++jt) {
+            const int key_tid = key_lane + jt * 16;
+            const int64_t kp = base_pos + key_tid;
+            if (key_tid < count && kp >= key_base && kp <= key_end) {
+                const size_t j = (size_t) (kp - key_base);
+                const size_t off = (j * (size_t) n_kv + (size_t) kvh) * (size_t) kWmmaHD + (size_t) dim0;
+                const uint2 kq = *reinterpret_cast<const uint2*>(kbuf + off);
+                const uint2 vq = *reinterpret_cast<const uint2*>(vbuf + off);
                 *reinterpret_cast<uint2*>(&sK[key_tid][dim0]) = kq;
+                const uint8_t* v8 = reinterpret_cast<const uint8_t*>(&vq);
+                const int panel = key_tid >> 4, kcol = key_tid & 15;
 #pragma unroll
-                for (int i = 0; i < 8; ++i) vv[i] *= sVI[dim0 + i];
-                const uint2 vq = pack_f8x8(vv);
-                const uint8_t* vb8 = reinterpret_cast<const uint8_t*>(&vq);
-#pragma unroll
-                for (int i = 0; i < 8; ++i) sVt[dim0 + i][key_tid] = vb8[i];
+                for (int i = 0; i < 8; ++i) sVt[panel][dim0 + i][kcol] = v8[i];
+                if (g8 == 0) sKS[key_tid] = kscale[j * (size_t) n_kv + (size_t) kvh];
             } else {
                 *reinterpret_cast<uint2*>(&sK[key_tid][dim0]) = make_uint2(0, 0);
+                const int panel = key_tid >> 4, kcol = key_tid & 15;
 #pragma unroll
-                for (int i = 0; i < 8; ++i) sVt[dim0 + i][key_tid] = 0;
+                for (int i = 0; i < 8; ++i) sVt[panel][dim0 + i][kcol] = 0;
                 if (g8 == 0) sKS[key_tid] = 0.f;
             }
-        }
-        __syncthreads();
+        }        __syncthreads();
 
         if (active) {
-            f32x8_t sc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            f32x8_t sc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            f32x8_t sc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int ks = 0; ks < 8; ++ks) {
-                const uint2 kk = *reinterpret_cast<const uint2*>(&sK[l16][ks * 16 + hk * 8]);
-                const i32x2_a kf = i32x2_a{(int) kk.x, (int) kk.y};
-                sc = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(qf8[ks], kf, sc);
+                const uint2 kk0 = *reinterpret_cast<const uint2*>(&sK[l16][ks * 16 + hk * 8]);
+                const i32x2_a kf0 = i32x2_a{(int) kk0.x, (int) kk0.y};
+                const uint2 kk1 = *reinterpret_cast<const uint2*>(&sK[16 + l16][ks * 16 + hk * 8]);
+                const i32x2_a kf1 = i32x2_a{(int) kk1.x, (int) kk1.y};
+                sc0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(qf8[ks], kf0, sc0);
+                sc1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(qf8[ks], kf1, sc1);
             }
-            const float kscol = sKS[l16];
+            const float kscol0 = sKS[l16], kscol1 = sKS[16 + l16];
             const int64_t win = p.sh.window;
-            const int64_t kp = base_pos + l16;
-            const bool key_present = l16 < count;
+            const int64_t kp0 = base_pos + l16, kp1 = base_pos + 16 + l16;
+            const bool kp_ok0 = l16 < count, kp_ok1 = 16 + l16 < count;
             const float L2E = 1.4426950408889634f;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -648,39 +683,47 @@ __global__ void __launch_bounds__(256) attn_prompt_fp8_kernel(const AttnPrompt p
                 const int64_t qidx = qbase + qr;
                 const bool qv_ok = qidx >= 0 && qidx < rows;
                 const int64_t qpos = p.pos0 + qidx;
-                const bool ok = key_present && qv_ok && kp <= qpos && (win == 0 || kp > qpos - win);
-                const float s = ok ? sc[j] * qsc[j] * kscol : -INFINITY;
-                float mx = s;
+                const bool ok0 = kp_ok0 && qv_ok && kp0 <= qpos && (win == 0 || kp0 > qpos - win);
+                const bool ok1 = kp_ok1 && qv_ok && kp1 <= qpos && (win == 0 || kp1 > qpos - win);
+                const float s0 = ok0 ? sc0[j] * qsc[j] * kscol0 : -INFINITY;
+                const float s1 = ok1 ? sc1[j] * qsc[j] * kscol1 : -INFINITY;
+                float mx = fmaxf(s0, s1);
                 mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
                 mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
                 mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 4));
                 mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
                 const float nm = fmaxf(mst[j], mx);
                 const float al = (mst[j] == -INFINITY || nm == mst[j]) ? 1.f : exp2f((mst[j] - nm) * L2E);
-                const float p = (s == -INFINITY) ? 0.f : exp2f((s - nm) * L2E);
+                const float p0 = (s0 == -INFINITY) ? 0.f : exp2f((s0 - nm) * L2E);
+                const float p1 = (s1 == -INFINITY) ? 0.f : exp2f((s1 - nm) * L2E);
                 if (al != 1.f) {
 #pragma unroll
                     for (int db = 0; db < 8; ++db) oo[db][j] *= al;
                 }
-                float sum = p;
+                float sum = p0 + p1;
                 sum += __shfl_xor_sync(0xffffffffu, sum, 1);
                 sum += __shfl_xor_sync(0xffffffffu, sum, 2);
                 sum += __shfl_xor_sync(0xffffffffu, sum, 4);
                 sum += __shfl_xor_sync(0xffffffffu, sum, 8);
                 mst[j] = nm;
                 lst[j] = lst[j] * al + sum;
-                const uint32_t p8 = __builtin_amdgcn_cvt_pk_fp8_f32(p * 448.f, 0.f, 0u, false);
-                sP[warp][qr][l16] = (uint8_t) (p8 & 0xffu);
+                sP[0][warp][qr][l16] = (uint8_t) (__builtin_amdgcn_cvt_pk_fp8_f32(p0 * 448.f, 0.f, 0u, false) & 0xffu);
+                sP[1][warp][qr][l16] = (uint8_t) (__builtin_amdgcn_cvt_pk_fp8_f32(p1 * 448.f, 0.f, 0u, false) & 0xffu);
             }
             __syncwarp();
-            const uint2 pu = *reinterpret_cast<const uint2*>(&sP[warp][l16][hk * 8]);
-            const i32x2_a pf = i32x2_a{(int) pu.x, (int) pu.y};
+            const uint2 pu0 = *reinterpret_cast<const uint2*>(&sP[0][warp][l16][hk * 8]);
+            const uint2 pu1 = *reinterpret_cast<const uint2*>(&sP[1][warp][l16][hk * 8]);
+            const i32x2_a pf0 = i32x2_a{(int) pu0.x, (int) pu0.y};
+            const i32x2_a pf1 = i32x2_a{(int) pu1.x, (int) pu1.y};
 #pragma unroll
             for (int db = 0; db < 8; ++db) {
                 const int dim = db * 16 + l16;
-                const uint2 vu = *reinterpret_cast<const uint2*>(&sVt[dim][hk * 8]);
-                const i32x2_a vf = i32x2_a{(int) vu.x, (int) vu.y};
-                oo[db] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(pf, vf, oo[db]);
+                const uint2 vu0 = *reinterpret_cast<const uint2*>(&sVt[0][dim][hk * 8]);
+                const uint2 vu1 = *reinterpret_cast<const uint2*>(&sVt[1][dim][hk * 8]);
+                const i32x2_a vf0 = i32x2_a{(int) vu0.x, (int) vu0.y};
+                const i32x2_a vf1 = i32x2_a{(int) vu1.x, (int) vu1.y};
+                oo[db] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(pf0, vf0, oo[db]);
+                oo[db] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(pf1, vf1, oo[db]);
             }
         }
         __syncthreads();
@@ -709,6 +752,10 @@ __global__ void __launch_bounds__(256) attn_prompt_fp8_kernel(const AttnPrompt p
 static float* g_attn_vfac = nullptr;
 static float* g_attn_vinv = nullptr;
 static size_t g_attn_vcap = 0;
+static uint8_t* g_attn_kfp8 = nullptr;
+static uint8_t* g_attn_vfp8 = nullptr;
+static float* g_attn_kscale = nullptr;
+static size_t g_attn_kvcap = 0, g_attn_kscap = 0;
 
 }  // namespace
 
@@ -719,9 +766,8 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     if (p.sh.n_kv <= 0 || p.sh.n_head % p.sh.n_kv || p.sh.n_head / p.sh.n_kv > kMaxGroup)
         throw std::invalid_argument("museglimmer attn_prompt (HIP): unsupported group");
     static const bool attn_old = std::getenv("BASALT_ATTN_OLD") != nullptr;
-    static const bool attn_f16 = std::getenv("BASALT_ATTN_F16") ? (std::atoi(std::getenv("BASALT_ATTN_F16")) != 0) : true;
-    static const bool attn_fp8 = !attn_f16 && std::getenv("BASALT_ATTN_FP8") &&
-                                 (std::atoi(std::getenv("BASALT_ATTN_FP8")) != 0);
+    static const bool attn_f16 = std::getenv("BASALT_ATTN_F16") ? (std::atoi(std::getenv("BASALT_ATTN_F16")) != 0) : false;
+    static const bool attn_fp8 = !attn_f16 && (std::getenv("BASALT_ATTN_FP8") ? (std::atoi(std::getenv("BASALT_ATTN_FP8")) != 0) : true);
     if (!attn_old && attn_fp8) {
         const int G = p.sh.n_head / p.sh.n_kv;
         const unsigned groups = (unsigned) ((G + 7) / 8);
@@ -751,6 +797,31 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
             g_attn_vcap = need;
         }
         const int64_t kend = p.pos0 + rows - 1;
+        const int64_t key_base = win > 0 ? std::max<int64_t>(0, (int64_t) 16 * kmin) : 0;
+        const int64_t nkeys = kend - key_base + 1;
+        const size_t kvneed = (size_t) nkeys * (size_t) p.sh.n_kv * (size_t) kWmmaHD;
+        const size_t ksneed = (size_t) nkeys * (size_t) p.sh.n_kv;
+        if (kvneed > g_attn_kvcap) {
+            if (g_attn_kfp8) cudaFree(g_attn_kfp8);
+            if (g_attn_vfp8) cudaFree(g_attn_vfp8);
+            g_attn_kfp8 = g_attn_vfp8 = nullptr;
+            g_attn_kvcap = 0;
+            if (cudaMalloc(&g_attn_kfp8, kvneed) != cudaSuccess || cudaMalloc(&g_attn_vfp8, kvneed) != cudaSuccess) {
+                cudaGetLastError();
+                throw std::runtime_error("museglimmer attn_prompt (HIP): FP8 K/V workspace");
+            }
+            g_attn_kvcap = kvneed;
+        }
+        if (ksneed > g_attn_kscap) {
+            if (g_attn_kscale) cudaFree(g_attn_kscale);
+            g_attn_kscale = nullptr;
+            g_attn_kscap = 0;
+            if (cudaMalloc(&g_attn_kscale, ksneed * sizeof(float)) != cudaSuccess) {
+                cudaGetLastError();
+                throw std::runtime_error("museglimmer attn_prompt (HIP): FP8 K scale workspace");
+            }
+            g_attn_kscap = ksneed;
+        }
         const int nchunks = 64;
         if (cudaMemsetAsync(g_attn_vfac, 0, need / 2, (cudaStream_t) stream) != cudaSuccess)
             throw std::runtime_error("museglimmer attn_prompt (HIP): FP8 scale clear");
@@ -759,8 +830,14 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
         const int nscale = (int) p.sh.n_kv * kWmmaHD;
         attn_fp8_vfin_kernel<<<dim3((unsigned) ((nscale + 255) / 256)), dim3(256), 0, (cudaStream_t) stream>>>(
             reinterpret_cast<uint32_t*>(g_attn_vfac), g_attn_vfac, g_attn_vinv, nscale);
+        if (nkeys > 0) {
+            const int64_t tasks = nkeys * (int64_t) p.sh.n_kv;
+            const unsigned pblocks = (unsigned) ((tasks + 7) / 8);
+            attn_fp8_predecode_kernel<<<dim3(pblocks), dim3(256), 0, (cudaStream_t) stream>>>(
+                p, key_base, nkeys, g_attn_vinv, g_attn_kfp8, g_attn_vfp8, g_attn_kscale);
+        }
         attn_prompt_fp8_kernel<<<dim3(rts, (unsigned) p.sh.n_kv, groups), dim3(256), 0, (cudaStream_t) stream>>>(
-            p, rows, kmin, g_attn_vinv, g_attn_vfac);
+            p, rows, kmin, g_attn_vfac, g_attn_kfp8, g_attn_vfp8, g_attn_kscale, key_base, kend);
     } else if (!attn_old) {
         const int G = p.sh.n_head / p.sh.n_kv;
         const unsigned groups = (unsigned) ((G + 7) / 8);

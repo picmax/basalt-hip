@@ -327,7 +327,7 @@ __global__ void __launch_bounds__(512) product_kernel(ProdArgs<MODE> p) {
     }
     __syncthreads();
     const int wg = warp >> 2, wn = warp & 3, l16 = lane & 15, hi_l = lane >> 4;
-    const int bn0 = (int) blockIdx.y * BN, m0 = (int) blockIdx.x * BM;
+    const int bn0 = (int) blockIdx.x * BN, m0 = (int) blockIdx.y * BM;
     const int K = (int) p.K;
     const int rows = p.rows;
     const uint8_t* w0 = (const uint8_t*) p.w0;
@@ -601,9 +601,11 @@ __global__ void __launch_bounds__(512) product_f8_kernel(ProdArgs<MODE> p) {
     }
     struct RawF8 {
         uint2 aq[8];
+        uint2 wq[SWIGLU ? 4 : 2];
         uint32_t wc[SWIGLU ? 4 : 2];
         uint8_t ws[SWIGLU ? 4 : 2];
     };
+    const bool use_pre = p.prew && p.w0_h != nullptr;
     auto load_raw = [&](int k0, RawF8& r) {
         const int ch = tid & 15;
         const int tok0 = tid >> 4;
@@ -624,10 +626,15 @@ __global__ void __launch_bounds__(512) product_f8_kernel(ProdArgs<MODE> p) {
             const int row = local >> 4, chw = local & 15;
             const int wr = bn0 + row;
             const int kk = k0 + chw * 8;
-            const uint8_t* wbase = mat ? w1 : w0;
-            const uint8_t* wsc = mat ? ws1c : ws0c;
-            r.wc[cq] = *reinterpret_cast<const uint32_t*>(wbase + wcode_off(wr, kk / 2, K, mat ? p.tiled1 : p.tiled0));
-            r.ws[cq] = wscale_at(wsc, wr, kk / 16, K, mat ? p.tiled1 : p.tiled0);
+            if (use_pre) {
+                const uint8_t* wbase8 = mat ? (const uint8_t*) p.w1_h : (const uint8_t*) p.w0_h;
+                r.wq[cq] = *reinterpret_cast<const uint2*>(wbase8 + (size_t) wr * (size_t) K + kk);
+            } else {
+                const uint8_t* wbase = mat ? w1 : w0;
+                const uint8_t* wsc = mat ? ws1c : ws0c;
+                r.wc[cq] = *reinterpret_cast<const uint32_t*>(wbase + wcode_off(wr, kk / 2, K, mat ? p.tiled1 : p.tiled0));
+                r.ws[cq] = wscale_at(wsc, wr, kk / 16, K, mat ? p.tiled1 : p.tiled0);
+            }
         }
     };
     auto store_raw = [&](const RawF8& r) {
@@ -645,7 +652,9 @@ __global__ void __launch_bounds__(512) product_f8_kernel(ProdArgs<MODE> p) {
             const int local = ci & 1023;
             const int row = local >> 4, chw = local & 15;
             uint2 q;
-            if (p.nodec) {
+            if (use_pre) {
+                q = r.wq[cq];
+            } else if (p.nodec) {
                 q = make_uint2(r.wc[cq], r.wc[cq]);
             } else {
                 const uint8_t* tb = &sFP[r.ws[cq]][0];
@@ -859,7 +868,7 @@ void launch_prod(ProdArgs<MODE>& p, void* stream) {
     const int prew = prew_env >= 0 ? (prew_env ? 1 : 0) : 0;
     p.prew = prew;
     static const int fp8_env = std::getenv("BASALT_FP8") ? std::atoi(std::getenv("BASALT_FP8")) : 1;
-    const dim3 grid((unsigned) ((p.tokens + 255) / 256), (unsigned) (p.rows / 64));
+    const dim3 grid((unsigned) (p.rows / 64), (unsigned) ((p.tokens + 255) / 256));
     if (fp8_env) {
         if (!g_fp8_lut_ready) {
             init_fp8_lut_kernel<<<16, 256, 0, (cudaStream_t) stream>>>();
@@ -882,14 +891,14 @@ void launch_prod(ProdArgs<MODE>& p, void* stream) {
             const unsigned wblocks = (unsigned) std::min<int64_t>(65535, (wtot + 511) / 512);
             predecode_w_f8_kernel<<<wblocks, 512, 0, (cudaStream_t) stream>>>(
                 static_cast<const uint8_t*>(p.w0),
-                static_cast<const uint8_t*>(p.w0) + (size_t) p.rows * (size_t) (p.K / 2), p.rows, (int) p.K, g_ws_w0_f8,
+                static_cast<const uint8_t*>(p.w0) + basalt::kernels::nvfp4p::scale_offset(p.rows, (int) p.K), p.rows, (int) p.K, g_ws_w0_f8,
                 p.tiled0);
             p.w0_h = reinterpret_cast<const uint16_t*>(g_ws_w0_f8);
             if constexpr (SWIGLU) {
                 ensure_ws_u8(g_ws_w1_f8, g_ws_w1_f8_cap, wneed, "fp8 weights up");
                 predecode_w_f8_kernel<<<wblocks, 512, 0, (cudaStream_t) stream>>>(
                     static_cast<const uint8_t*>(p.w1),
-                    static_cast<const uint8_t*>(p.w1) + (size_t) p.rows * (size_t) (p.K / 2), p.rows, (int) p.K, g_ws_w1_f8,
+                    static_cast<const uint8_t*>(p.w1) + basalt::kernels::nvfp4p::scale_offset(p.rows, (int) p.K), p.rows, (int) p.K, g_ws_w1_f8,
                     p.tiled1);
                 p.w1_h = reinterpret_cast<const uint16_t*>(g_ws_w1_f8);
             }
