@@ -371,6 +371,22 @@ class _AmdSysfs:
             return None
         return f"ROCm {ver.splitlines()[0].strip()}"
 
+    @staticmethod
+    def _effective_width(dev_dir):
+        """The narrowest negotiated width from the endpoint up through its PCIe parents.
+        An endpoint can advertise x16 while the root port/downstream link is bifurcated to x8."""
+        widths = []
+        d = os.path.realpath(dev_dir)
+        while True:
+            w = _read_int(os.path.join(d, "current_link_width"))
+            if w is not None and w > 0:
+                widths.append(w)
+            parent = os.path.dirname(d)
+            if not parent or parent == d:
+                break
+            d = parent
+        return min(widths) if widths else None
+
     def read(self):
         if not self.dev:
             return {}
@@ -391,7 +407,7 @@ class _AmdSysfs:
         out["power_limit"] = cap / 1_000_000.0 if cap is not None else None
         out["pcie_gen"] = _pcie_gen(_read_text(os.path.join(self.dev, "current_link_speed")))
         out["pcie_gen_max"] = _pcie_gen(_read_text(os.path.join(self.dev, "max_link_speed")))
-        out["pcie_width"] = _read_int(os.path.join(self.dev, "current_link_width"))
+        out["pcie_width"] = self._effective_width(self.dev)
         out["pcie_rx_mb"] = None
         out["pcie_tx_mb"] = None
         f1 = _read_int(os.path.join(hw, "freq1_input")) if hw else None
