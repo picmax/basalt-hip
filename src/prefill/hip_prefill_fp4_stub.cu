@@ -562,7 +562,30 @@ __global__ void __launch_bounds__(512) predecode_w_f8_kernel(const uint8_t* __re
     }
 }
 
-template <int MODE>
+__global__ void __launch_bounds__(512) predecode_w_f8_tiled_kernel(const uint8_t* __restrict__ w,
+                                                                     const uint8_t* __restrict__ wsc, int rows, int K,
+                                                                     uint8_t* __restrict__ out, int tiled) {
+    const int64_t tiles = (int64_t) (rows / 64) * (int64_t) (K / 128);
+    const int64_t total = tiles * 1024;
+    const int stages = K / 128;
+    for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (int64_t) gridDim.x * blockDim.x) {
+        const int64_t tile = idx >> 10;
+        const int rem = (int) (idx & 1023);
+        const int rb = (int) (tile / stages), stage = (int) (tile - (int64_t) rb * stages);
+        const int wr = rb * 64 + (rem >> 4);
+        const int ch = rem & 15;
+        const int kk = stage * 128 + ch * 8;
+        const uint32_t cw = *reinterpret_cast<const uint32_t*>(w + wcode_off(wr, kk / 2, K, tiled));
+        const uint8_t sb = wscale_at(wsc, wr, kk / 16, K, tiled);
+        const uint4 hv = dec_chunk_half(cw, sb);
+        uint32_t lo, hi;
+        h8_to_f8x8(hv, lo, hi);
+        *reinterpret_cast<uint2*>(out + idx * 8) = make_uint2(lo, hi);
+    }
+}
+
+template <int MODE, bool PREW>
 __global__ void __launch_bounds__(512) product_f8_kernel(ProdArgs<MODE> p) {
     constexpr bool SWIGLU = (MODE >= 3 && MODE <= 5);
     constexpr int BN = 64, BM = 256, BK = 128;
@@ -594,11 +617,11 @@ __global__ void __launch_bounds__(512) product_f8_kernel(ProdArgs<MODE> p) {
     }
     struct RawF8 {
         uint2 aq[8];
-        uint2 wq[SWIGLU ? 4 : 2];
-        uint32_t wc[SWIGLU ? 4 : 2];
-        uint8_t ws[SWIGLU ? 4 : 2];
+        union {
+            uint2 wq[SWIGLU ? 4 : 2];
+            struct { uint32_t wc[SWIGLU ? 4 : 2]; uint8_t ws[SWIGLU ? 4 : 2]; };
+        };
     };
-    const bool use_pre = p.prew && p.w0_h != nullptr;
     auto load_raw = [&](int k0, RawF8& r) {
         const int ch = tid & 15;
         const int tok0 = tid >> 4;
@@ -619,9 +642,11 @@ __global__ void __launch_bounds__(512) product_f8_kernel(ProdArgs<MODE> p) {
             const int row = local >> 4, chw = local & 15;
             const int wr = bn0 + row;
             const int kk = k0 + chw * 8;
-            if (use_pre) {
+            if constexpr (PREW) {
                 const uint8_t* wbase8 = mat ? (const uint8_t*) p.w1_h : (const uint8_t*) p.w0_h;
-                r.wq[cq] = *reinterpret_cast<const uint2*>(wbase8 + (size_t) wr * (size_t) K + kk);
+                const size_t off = ((size_t) (wr >> 6) * (size_t) (K / 128) + (size_t) (k0 >> 7)) * 8192u +
+                                   (size_t) (wr & 63) * 128u + (size_t) (chw * 8);
+                r.wq[cq] = *reinterpret_cast<const uint2*>(wbase8 + off);
             } else {
                 const uint8_t* wbase = mat ? w1 : w0;
                 const uint8_t* wsc = mat ? ws1c : ws0c;
@@ -645,7 +670,7 @@ __global__ void __launch_bounds__(512) product_f8_kernel(ProdArgs<MODE> p) {
             const int local = ci & 1023;
             const int row = local >> 4, chw = local & 15;
             uint2 q;
-            if (use_pre) {
+            if constexpr (PREW) {
                 q = r.wq[cq];
             } else if (p.nodec) {
                 q = make_uint2(r.wc[cq], r.wc[cq]);
@@ -851,6 +876,54 @@ __global__ void __launch_bounds__(512) product_bf16act_kernel(const uint8_t* __r
         }
 }
 
+static uint8_t* g_pre_pool = nullptr;
+static size_t g_pre_cap = 0, g_pre_used = 0;
+static bool g_pre_init_tried = false;
+struct PreEntry { const void* ptr; uint8_t* dev; };
+static PreEntry g_pre_entries[256];
+static int g_pre_n = 0;
+static PreEntry* pre_lookup(const void* p) {
+    for (int i = 0; i < g_pre_n; ++i) if (g_pre_entries[i].ptr == p) return &g_pre_entries[i];
+    return nullptr;
+}
+static bool pre_pair(const void* p0, const void* p1, int rows, int64_t K, int tiled0, int tiled1, bool two,
+                     uint8_t** d0, uint8_t** d1, void* stream) {
+    const size_t bytes = (size_t) rows * (size_t) K;
+    const size_t need = bytes * (two ? 2u : 1u);
+    PreEntry* e0 = pre_lookup(p0);
+    PreEntry* e1 = two ? pre_lookup(p1) : nullptr;
+    if (e0 && (!two || e1)) { *d0 = e0->dev; if (two) *d1 = e1->dev; return true; }
+    if (!g_pre_init_tried) {
+        g_pre_init_tried = true;
+        size_t freeb = 0, totalb = 0;
+        if (cudaMemGetInfo(&freeb, &totalb) == cudaSuccess && freeb > (4ull << 30)) {
+            size_t want = freeb - (2ull << 30);
+            if (want > (11ull << 30)) want = (11ull << 30);
+            want &= ~(size_t) 4095;
+            if (cudaMalloc(&g_pre_pool, want) == cudaSuccess) g_pre_cap = want;
+            else cudaGetLastError();
+        }
+    }
+    if (!g_pre_pool || g_pre_used + need > g_pre_cap || g_pre_n + (two ? 2 : 1) > 256) return false;
+    uint8_t* a = g_pre_pool + g_pre_used; g_pre_used += bytes;
+    uint8_t* b = two ? g_pre_pool + g_pre_used : nullptr; if (two) g_pre_used += bytes;
+    const int64_t chunks_per_row = K / 8;
+    const int64_t total = (int64_t) rows * chunks_per_row;
+    const unsigned blocks = (unsigned) std::min<int64_t>(65535, (total + 511) / 512);
+    const uint8_t* w0 = static_cast<const uint8_t*>(p0);
+    const uint8_t* sc0 = w0 + basalt::kernels::nvfp4p::scale_offset(rows, (int) K);
+    predecode_w_f8_tiled_kernel<<<blocks, 512, 0, (cudaStream_t) stream>>>(w0, sc0, rows, (int) K, a, tiled0);
+    if (two) {
+        const uint8_t* w1 = static_cast<const uint8_t*>(p1);
+        const uint8_t* sc1 = w1 + basalt::kernels::nvfp4p::scale_offset(rows, (int) K);
+        predecode_w_f8_tiled_kernel<<<blocks, 512, 0, (cudaStream_t) stream>>>(w1, sc1, rows, (int) K, b, tiled1);
+    }
+    if (!e0) { g_pre_entries[g_pre_n] = {p0, a}; e0 = &g_pre_entries[g_pre_n++]; }
+    if (two && !e1) { g_pre_entries[g_pre_n] = {p1, b}; e1 = &g_pre_entries[g_pre_n++]; }
+    *d0 = e0->dev; if (two) *d1 = e1->dev;
+    return true;
+}
+
 // separate ADD flag via MODE 6 for plain add float
 template <int MODE>
 void launch_prod(ProdArgs<MODE>& p, void* stream) {
@@ -877,7 +950,20 @@ void launch_prod(ProdArgs<MODE>& p, void* stream) {
                 static_cast<const uint8_t*>(p.act) + (size_t) p.tokens * (size_t) (p.K / 2), p.tokens, (int) p.K, g_ws_a_f8);
         }
         p.act_h = reinterpret_cast<const uint16_t*>(g_ws_a_f8);
-        if (prew) {
+        bool pre_hit = false;
+        static const bool no_pcache = std::getenv("BASALT_PRE_CACHE") && std::atoi(std::getenv("BASALT_PRE_CACHE")) == 0;
+        if (!prew && !no_pcache && p.tokens >= 512 && (p.rows >= 10000 || p.K >= 10000)) {
+            uint8_t* d0 = nullptr; uint8_t* d1 = nullptr;
+            const bool two = SWIGLU;
+            if (pre_pair(p.w0, SWIGLU ? p.w1 : p.w0, p.rows, p.K, p.tiled0, SWIGLU ? p.tiled1 : 0, two, &d0, &d1, stream)) {
+                p.prew = 1;
+                p.w0_h = reinterpret_cast<const uint16_t*>(d0);
+                if (SWIGLU) p.w1_h = reinterpret_cast<const uint16_t*>(d1);
+                pre_hit = true;
+            }
+        }
+        if (pre_hit) {
+        } else if (prew) {
             const size_t wneed = (size_t) p.rows * (size_t) p.K;
             ensure_ws_u8(g_ws_w0_f8, g_ws_w0_f8_cap, wneed, "fp8 weights");
             const int64_t wtot = (int64_t) p.rows * (int64_t) (p.K / 8);
@@ -898,7 +984,10 @@ void launch_prod(ProdArgs<MODE>& p, void* stream) {
         } else {
             p.w0_h = p.w1_h = nullptr;
         }
-        product_f8_kernel<MODE><<<grid, 512, 0, (cudaStream_t) stream>>>(p);
+        if (p.prew && p.w0_h != nullptr)
+            product_f8_kernel<MODE, true><<<grid, 512, 0, (cudaStream_t) stream>>>(p);
+        else
+            product_f8_kernel<MODE, false><<<grid, 512, 0, (cudaStream_t) stream>>>(p);
         return;
     }
     // FP16 path: predecode activations once, weights inline (optional predecode via BASALT_PREW).
