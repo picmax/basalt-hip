@@ -1,4 +1,10 @@
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt-HIP" width="480"></picture></p>
+
+# Basalt-HIP
+
+**Basalt-HIP is the AMD HIP/ROCm fork of [Basalt](https://github.com/jesdga95/basalt).** Upstream Basalt targets NVIDIA Blackwell GPUs only; this fork adds the HIP backend/shim and runs the engine on AMD hardware. Current tested configuration: **Muse Glimmer 1.5 30B NVFP4** on a **Radeon AI PRO R9700 32 GB (gfx1201 / RDNA4)** with **ROCm 10.2.0 / HIP 7.17** on Ubuntu 26.04 (Ryzen 9 9900X, 96 GB DDR5). Internal C++ namespace and command names remain `basalt` for compatibility; release tags use `v<version>-hip-r9700.<n>`.
+
+The upstream project description follows; NVIDIA Blackwell/CUDA requirements apply to upstream builds, not to the HIP build.
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B** (opt-in), **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
