@@ -4,9 +4,22 @@
 
 **Basalt-HIP is the AMD HIP/ROCm fork of [Basalt](https://github.com/jesdga95/basalt).** Upstream Basalt targets NVIDIA Blackwell GPUs only; this fork adds the HIP backend/shim and runs the engine on AMD hardware. Current tested configuration: **Muse Glimmer 1.5 30B NVFP4** on a **Radeon AI PRO R9700 32 GB (gfx1201 / RDNA4)** with **ROCm 10.2.0 / HIP 7.17** on Ubuntu 26.04 (Ryzen 9 9900X, 96 GB DDR5). Internal C++ namespace and command names remain `basalt` for compatibility; release tags use `v<version>-hip-r9700.<n>`.
 
-The upstream project description follows; NVIDIA Blackwell/CUDA requirements apply to upstream builds, not to the HIP build.
-
 **AMD users start here: [docs/hip-getting-started.md](docs/hip-getting-started.md)** — prerequisites, model pack download/verify, ROCm/HIP build commands, launch parameters, sample configs (`docs/hip/configs/`) and the portable launcher (`scripts/serve-muse-glimmer.sh`).
+
+## Provenance and scope
+
+Basalt-HIP sits on three layers, and the distinction matters when reading performance numbers or old notes:
+
+- **Upstream [jesdga95/basalt](https://github.com/jesdga95/basalt)** — the NVIDIA Blackwell/CUDA engine and all model implementations. It is the upstream project described below; none of its CUDA code is ours.
+- **[losingle/basalt](https://github.com/losingle/basalt)** — the first AMD HIP/RDNA4 fork, created for the **Inkling 2 Mini port to gfx1201** (HIP shim, RDNA4 WMMA helpers, MMQ/Q8/MoE/FP4/MXFP8 prefill kernels, vision port, HIP VMM/memory layer, and dual-R9700 TP2+EP2 experiments). It did **not** add Qwen4 HIP support: its `qwen4exp` source was unchanged from upstream. We forked from it at commit `c0b454934` (Nov 28, 2026); most of the inherited HIP/Inkling delta in this repo still comes from that fork (about 71% of the current delta vs upstream v0.11, including the Inkling 2 files under `src/models/inkling2/` and the shared HIP kernels).
+- **Basalt-HIP (this repository)** — builds on that fork and adds our work on top:
+  - merged upstream **Basalt 0.11.0** (`7b8f2a36f`, Dec 23 2026) while keeping gfx1201 runnable;
+  - made **Muse Glimmer 1.5 30B NVFP4** the validated single-R9700 target: register-decoded tiled NVFP4 decode kernels, FP8 prompt attention and prefill products/cache, vision encoder support including the native MXFP8 HIP product and cache lending, KV-pool cache reclaim (no idle-conversation eviction stalls), AMD telemetry and effective PCIe-width reporting, LAN/API-key launcher, and the [getting-started guide](docs/hip-getting-started.md), sample configs and portable launcher;
+  - **Qwen4-35B-A3B**: our own initial gfx1201 kernel port is commit `d63ed8abf` (`hip-qwen4exp`), but it is not part of this release's validated path; the further Qwen4 HIP work lives on the separate `mergetrial` branch and is not merged into `hip-latest`/`main` here.
+
+`docs/rocm-gfx1201.md` is **historical losingle port documentation** for the earlier Inkling 2 branch (including dual-R9700 claims we did not run or verify); it is kept for provenance, not as a description of the validated Muse Glimmer release.
+
+The upstream project description follows; NVIDIA Blackwell/CUDA requirements apply to upstream builds, not to the HIP build.
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B** (opt-in), **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
