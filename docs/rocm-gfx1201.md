@@ -1,5 +1,9 @@
 # ROCm / HIP (`gfx1201` / Radeon AI PRO R9700) Port Status
 
+> Historical port notes for the earlier `feat/rocm-gfx1201` branch (ROCm 7.2.4, Inkling 2). For the current **Basalt-HIP**
+> release (ROCm 10.2 / HIP 7.17, Muse Glimmer 1.5 30B NVFP4) and build/run instructions, start at
+> [hip-getting-started.md](hip-getting-started.md).
+
 Status of the `feat/rocm-gfx1201` branch on AMD Radeon AI PRO R9700 (`gfx1201`, RDNA4 wave32, `32624 MiB` total VRAM per card, 64 KiB LDS per CU). All original NVIDIA CUDA codepaths remain preserved under `#else` / `#if !defined(BASALT_HIP)`.
 
 ## 1. Environment & Build
