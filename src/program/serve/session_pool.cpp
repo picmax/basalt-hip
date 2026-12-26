@@ -2,6 +2,10 @@
 // back, the yields, and the memory replies.
 #include "session_runtime.hpp"
 
+// Provided by the HIP FP8 prefill stub; absent on other builds. Its decoded-weight cache is optional and can be
+// dropped when the KV pool needs the card's spare memory, instead of evicting an idle conversation.
+extern "C" __attribute__((weak)) void basalt_hip_prefill_fp8_cache_release();
+
 namespace basalt::program::serve {
 
 /// A checkpoint's or a parked conversation's running state back into the session.
@@ -313,7 +317,18 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     bool failed = false;
     basalt::model::Result r;
+    bool cache_dropped = false;
+    const auto drop_prefill_cache = [&]() {
+        if (cache_dropped || !basalt_hip_prefill_fp8_cache_release) return;
+        cache_dropped = true;
+        basalt_hip_prefill_fp8_cache_release();
+        basalt::log::info("basalt serve", "KV pool: dropped the decoded FP8 weight cache to back slot %d's %lld positions (%s)",
+                          b, (long long) positions, s.kv_pool_line().c_str());
+    };
     if (force_yield) {
+        r = s.kv_back(positions);
+        if (r.status != basalt::model::Status::Refused) return r;
+        drop_prefill_cache();
         r = s.kv_back(positions);
         if (r.status != basalt::model::Status::Refused) return r;
         const double now = busy_now();
@@ -348,6 +363,9 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         r = s.kv_back(positions);
         if (r.status != basalt::model::Status::Refused) return r;
     }
+    drop_prefill_cache();
+    r = s.kv_back(positions);
+    if (r.status != basalt::model::Status::Refused) return r;
     bool noted = false;
     for (const auto& idle : pool_idle(b, solo)) {
         if (!noted) {
